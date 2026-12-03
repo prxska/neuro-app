@@ -75,6 +75,40 @@ rondas puede tardar unos diez minutos. Para la primera prueba usa una sesión
 con pocas rondas; para uso interactivo real conviene GPU o un servidor con más
 CPU.
 
+En el host Linux que ya usa Tailscale (por ejemplo `archlinux`), el equivalente
+para dejarla como servicio es:
+
+```ini
+# /etc/systemd/system/neuroflex-ai.service
+[Unit]
+Description=NeuroFlex ONNX API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=usuario
+WorkingDirectory=/home/usuario/neuroflex-dashboard
+ExecStart=/home/usuario/neuroflex-onnx-artifacts/venv/bin/python scripts/ai_api.py \
+  --model-dir /home/usuario/neuroflex-onnx-artifacts/source/neuroflex-scenes-v1-merged-fp16 \
+  --onnx-dir /home/usuario/neuroflex-onnx-artifacts/modelo_qwen_onnx_int8 \
+  --port 8000
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now neuroflex-ai
+sudo tailscale serve --bg 8000
+tailscale serve status
+```
+
+Ajusta usuario y rutas. No expongas el puerto 8000 en el router: Tailscale
+Serve es el único acceso y añade la cabecera `Tailscale-User-Login` que la API
+exige.
+
 ### 4. Apuntar el dashboard a la API
 
 `.env.development.local` y `.env.production.local` deben contener la URL HTTPS
