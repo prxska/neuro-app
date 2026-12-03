@@ -81,8 +81,11 @@ function finiteNumber(value: unknown): number | null {
 }
 
 function sessionTimestamp(session: SessionData): number | null {
-  if (!session.timestamp) return null;
-  const parsed = Date.parse(session.timestamp);
+  const value =
+    session.timestamp ??
+    (typeof session.fecha_inicio === 'string' ? session.fecha_inicio : null);
+  if (!value) return null;
+  const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : null;
 }
 
