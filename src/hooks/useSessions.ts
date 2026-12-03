@@ -12,7 +12,7 @@ export interface SessionData {
   metricas: any;
 }
 
-export const API_BASE_URL = 'https://ucgkiesz19.execute-api.us-east-1.amazonaws.com/v1';
+export const API_BASE_URL = 'https://dxc81isbx0.execute-api.us-east-1.amazonaws.com/v1/';
 
 export function useSessions(participanteId: string) {
   const [sessions, setSessions] = useState<SessionData[]>([]);
@@ -31,7 +31,7 @@ export function useSessions(participanteId: string) {
       const { token } = JSON.parse(storedSession);
       
       // Consultamos a AWS
-      const url = `${API_BASE_URL}/scenes?participantId=${participanteId}&tenantId=habA`;
+      const url = `${API_BASE_URL}scenes?participantId=${participanteId}&tenantId=habA`;
       const response = await fetch(url, {
         method: 'GET',
         headers: {

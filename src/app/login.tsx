@@ -50,7 +50,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 const COGNITO_REGION = 'us-east-1';
 
-const COGNITO_CLIENT_ID = '1j8npff1bfkcbt1kjstt7ta6kd';
+const COGNITO_CLIENT_ID = '1uggjog2ckan0n7pkmiomj40f6';
 
 
 

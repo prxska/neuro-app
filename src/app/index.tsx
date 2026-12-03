@@ -268,7 +268,7 @@ const { sessions, loading: sessionsLoading, error: sessionsError, refetch } = us
 
 
 
-const response = await fetch(`${API_BASE_URL}/scenes?participantId=${participanteId}&tenantId=habA&sessionId=${sessionId}`,  {
+const response = await fetch(`${API_BASE_URL}scenes?participantId=${participanteId}&tenantId=habA&sessionId=${sessionId}`,  {
 
                 method: 'DELETE',
 
