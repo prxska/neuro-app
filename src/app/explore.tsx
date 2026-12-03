@@ -17,7 +17,7 @@ export default function TabTwoScreen() {
   const theme = useTheme();
 
   const [refreshing, setRefreshing] = useState(false);
-  const { sessions, loading, error, refetch } = useSessions('P001');
+  const { sessions, loading, error, refetch } = useSessions();
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -45,7 +45,7 @@ export default function TabTwoScreen() {
       <ThemedView style={[styles.scrollView, styles.centerContent, { backgroundColor: theme.background }]}>
         <ActivityIndicator size="large" color="#0284c7" />
         <ThemedText style={{ marginTop: Spacing.two }} themeColor="textSecondary">
-          Consultando registros reales en AWS DynamoDB...
+          Consultando sesiones en Firebase Firestore...
         </ThemedText>
       </ThemedView>
     );
@@ -55,7 +55,7 @@ export default function TabTwoScreen() {
     return (
       <ThemedView style={[styles.scrollView, styles.centerContent, { backgroundColor: theme.background }]}>
         <ThemedText type="subtitle" style={{ color: '#f87171' }}>
-          Error al consultar la API de AWS
+          Error al consultar Firebase
         </ThemedText>
         <ThemedText style={{ marginTop: Spacing.one, textAlign: 'center' }} themeColor="textSecondary">
           {error}
@@ -70,7 +70,7 @@ export default function TabTwoScreen() {
         <ThemedView style={styles.titleContainer}>
           <ThemedText type="subtitle">Telemetría de Sesiones VR</ThemedText>
           <ThemedText style={styles.centerText} themeColor="textSecondary">
-            Silo AWS: Participante P001 • {sessions.length} registro(s) en caliente
+            Firebase Firestore • {sessions.length} sesión(es)
           </ThemedText>
         </ThemedView>
 
@@ -84,10 +84,10 @@ export default function TabTwoScreen() {
           ListEmptyComponent={
             <ThemedView type="backgroundElement" style={styles.emptyCard}>
               <ThemedText style={styles.emptyCardTitle}>
-                Sin registros activos en DynamoDB
+                Sin sesiones guardadas en Firestore
               </ThemedText>
               <ThemedText style={styles.emptyCardText}>
-                Inyecta una sesión desde PowerShell para validar la ingesta SQS/Worker.
+                Las sesiones disponibles aparecerán aquí al guardarse en Firebase.
               </ThemedText>
             </ThemedView>
           }

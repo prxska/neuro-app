@@ -11,8 +11,6 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
 
-  Alert,
-
   Animated,
 
   Easing,
@@ -29,6 +27,8 @@ import {
 
   Text,
 
+  TextInput,
+
   TouchableOpacity,
 
   View
@@ -36,13 +36,92 @@ import {
 
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { API_BASE_URL, useSessions } from '../hooks/useSessions';
+import { useSessions } from '../hooks/useSessions';
+import type {
+  SessionData,
+  SessionDifficulty,
+  SessionRound,
+  SessionScene,
+} from '../hooks/useSessions';
+import {
+  buildMlDiagnostic,
+  estimateRoundBreakdown,
+  predictCognitivePerformance,
+} from '../services/cognitiveModel';
+import {
+  generateSessionSummaries,
+  type GeneratedSessionSummaries,
+} from '../services/remoteAi';
+import { downloadSessionReport } from '../services/sessionReport';
 
 
 
 type UserRole = 'Admin Plataforma' | 'Admin Institución' | 'Especialista' | 'Auditor';
 
 type TabType = 'Métricas' | 'Sesiones VR' | 'Costos y Nube';
+type DataRecord = Record<string, unknown>;
+
+const SCORE_STATES = {
+  positive: { label: 'POSITIVO', color: '#86EFAC', background: 'rgba(34, 197, 94, 0.18)' },
+  neutral: { label: 'NEUTRO', color: '#FDE68A', background: 'rgba(234, 179, 8, 0.18)' },
+  negative: { label: 'NEGATIVO', color: '#FDA4AF', background: 'rgba(244, 63, 94, 0.18)' },
+} as const;
+
+const ROUND_METRICS: Record<string, { key: string; label: string }[]> = {
+  puzzle: [
+    { key: 'totalPieces', label: 'Piezas totales' },
+    { key: 'aidsUsed', label: 'Ayudas utilizadas' },
+    { key: 'rotationEnabled', label: 'Rotación habilitada' },
+    { key: 'activeTimeMs', label: 'Tiempo activo' },
+  ],
+  memory: [
+    { key: 'totalPairs', label: 'Pares totales' },
+    { key: 'pairsFound', label: 'Pares encontrados' },
+    { key: 'aidsUsed', label: 'Ayudas utilizadas' },
+    { key: 'previewDurationMs', label: 'Tiempo de vista previa' },
+    { key: 'activeTimeMs', label: 'Tiempo activo' },
+  ],
+  pigeons: [
+    { key: 'actualPigeonCount', label: 'Cantidad correcta' },
+    { key: 'userPigeonCount', label: 'Respuesta' },
+    { key: 'displayDurationMs', label: 'Tiempo de exposición' },
+    { key: 'retentionDelayMs', label: 'Tiempo de retención' },
+    { key: 'movementLevel', label: 'Movimiento' },
+  ],
+};
+
+function recordValue(value: unknown): DataRecord {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as DataRecord)
+    : {};
+}
+
+function getRoundValue(round: SessionRound, key: string): unknown {
+  const directValue = round[key];
+  return directValue ?? recordValue(round.metrics)[key];
+}
+
+function displayMetric(value: unknown, key: string): string {
+  if (typeof value === 'boolean') return value ? 'Sí' : 'No';
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return key.endsWith('Ms')
+      ? `${(value / 1000).toFixed(1)} s`
+      : String(value);
+  }
+  if (typeof value === 'string') return value;
+  return 'No registrado';
+}
+
+function formatProbability(value: number): string {
+  return `${Math.round(value * 100)}%`;
+}
+
+function sceneIcon(sceneId: string): string {
+  if (sceneId === 'puzzle') return '🧩';
+  if (sceneId === 'memory') return '🃏';
+  if (sceneId === 'pigeons') return '🕊️';
+  return '🎮';
+}
 
 
 
@@ -60,9 +139,8 @@ interface TabItem {
 
 
 
-const parseSceneSummaries = (raw: unknown): any[] => {
-
-  if (Array.isArray(raw)) return raw;
+const parseSceneSummaries = (raw: unknown): DataRecord[] => {
+  if (Array.isArray(raw)) return raw.map(recordValue);
 
 
 
@@ -72,7 +150,7 @@ const parseSceneSummaries = (raw: unknown): any[] => {
 
       const parsed = JSON.parse(raw);
 
-      return Array.isArray(parsed) ? parsed : [];
+      return Array.isArray(parsed) ? parsed.map(recordValue) : [];
 
     } catch {
 
@@ -90,7 +168,7 @@ const parseSceneSummaries = (raw: unknown): any[] => {
 
 
 
-const getSummaryText = (escena: any) =>
+const getSummaryText = (escena: DataRecord) =>
 
   typeof escena?.resumen_ia === 'string' ? escena.resumen_ia.trim() : '';
 
@@ -134,6 +212,75 @@ const getSummaryDisplayText = (summary: string) => {
 
 
 
+const ROLE_CONFIG: Record<
+  UserRole,
+  {
+    scope: string;
+    summary: string;
+    canManageProfiles: boolean;
+    canManageGlobal: boolean;
+    canCreateSessions: boolean;
+    canExportPdf: boolean;
+    canUseAi: boolean;
+    canViewCosts: boolean;
+  }
+> = {
+  'Admin Plataforma': {
+    scope: 'Acceso global',
+    summary: 'Perfiles, permisos, instituciones, sesiones y costos nube.',
+    canManageProfiles: true,
+    canManageGlobal: true,
+    canCreateSessions: true,
+    canExportPdf: true,
+    canUseAi: true,
+    canViewCosts: true,
+  },
+  'Admin Institución': {
+    scope: 'CESFAM / Clínica',
+    summary: 'Gestiona especialistas y auditores de su centro.',
+    canManageProfiles: true,
+    canManageGlobal: false,
+    canCreateSessions: false,
+    canExportPdf: true,
+    canUseAi: true,
+    canViewCosts: false,
+  },
+  Especialista: {
+    scope: 'Clínico · Sesiones VR',
+    summary: 'Crea sesiones, revisa métricas, diagnóstico ML y resumen IA.',
+    canManageProfiles: false,
+    canManageGlobal: false,
+    canCreateSessions: true,
+    canExportPdf: true,
+    canUseAi: true,
+    canViewCosts: false,
+  },
+  Auditor: {
+    scope: 'Solo lectura · Auditoría',
+    summary: 'Revisa métricas y descarga informes PDF de sesiones.',
+    canManageProfiles: false,
+    canManageGlobal: false,
+    canCreateSessions: false,
+    canExportPdf: true,
+    canUseAi: false,
+    canViewCosts: false,
+  },
+};
+
+interface DemoProfile {
+  id: string;
+  name: string;
+  role: UserRole;
+  center: string;
+  active: boolean;
+}
+
+const INITIAL_DEMO_PROFILES: DemoProfile[] = [
+  { id: 'p-1', name: 'Dra. Sofía Rojas', role: 'Especialista', center: 'CESFAM Norte', active: true },
+  { id: 'p-2', name: 'Carlos Méndez', role: 'Auditor', center: 'CESFAM Norte', active: true },
+  { id: 'p-3', name: 'Ana Paredes', role: 'Admin Institución', center: 'Clínica Central', active: true },
+];
+
 export default function DashboardScreen() {
 
   const [activeRole, setActiveRole] = useState<UserRole>('Admin Plataforma');
@@ -146,14 +293,52 @@ export default function DashboardScreen() {
 
   const [refreshing, setRefreshing] = useState(false);
 
+  const [demoProfiles, setDemoProfiles] = useState<DemoProfile[]>(INITIAL_DEMO_PROFILES);
+  const [showProfileForm, setShowProfileForm] = useState(false);
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newProfileRole, setNewProfileRole] = useState<UserRole>('Especialista');
+  const [newProfileCenter, setNewProfileCenter] = useState('CESFAM Norte');
+
+  const [demoSessions, setDemoSessions] = useState<SessionData[]>([]);
+  const [showSessionForm, setShowSessionForm] = useState(false);
+  const [newSessionPatient, setNewSessionPatient] = useState('');
+  const [newSessionScene, setNewSessionScene] = useState<'puzzle' | 'memory' | 'pigeons'>('puzzle');
+
+  const roleConfig = ROLE_CONFIG[activeRole];
 
 
-const { sessions, loading: sessionsLoading, error: sessionsError, refetch } = useSessions('p-375e5705f6924bb698be36037ca249d6');
+
+const { sessions, loading: sessionsLoading, error: sessionsError, refetch } = useSessions();
+const allSessions = [...demoSessions, ...sessions];
+
+  useEffect(() => {
+    if (activeTab === 'Costos y Nube' && !roleConfig.canViewCosts) {
+      setActiveTab('Métricas');
+    }
+  }, [activeTab, roleConfig.canViewCosts]);
 
   // Estado para manejar qué tarjeta tiene la burbuja abierta
 
   const [expandedSession, setExpandedSession] = useState<string | null>(null);
-
+  const [expandedDifficulty, setExpandedDifficulty] = useState<{
+    sessionId: string;
+    difficultyKey: string;
+  } | null>(null);
+  const [reportingSessionId, setReportingSessionId] = useState<string | null>(
+    null,
+  );
+  const [reportError, setReportError] = useState<{
+    sessionId: string;
+    message: string;
+  } | null>(null);
+  const [aiGenerationSessionId, setAiGenerationSessionId] = useState<string | null>(null);
+  const [aiGenerationError, setAiGenerationError] = useState<{
+    sessionId: string;
+    message: string;
+  } | null>(null);
+  const [generatedAiSummaries, setGeneratedAiSummaries] = useState<
+    Record<string, GeneratedSessionSummaries>
+  >({});
   const bubbleAnim = useRef(new Animated.Value(0)).current;
 
 
@@ -224,92 +409,6 @@ const { sessions, loading: sessionsLoading, error: sessionsError, refetch } = us
 
 
 
-  const handleDeleteSession = (sessionId: string) => {
-
-    Alert.alert(
-
-      "Eliminar Sesión",
-
-      "¿Seguro que quieres eliminar esta sesión de la base de datos?",
-
-      [
-
-        { text: "Cancelar", style: "cancel" },
-
-        {
-
-          text: "Eliminar",
-
-          style: "destructive",
-
-          onPress: async () => {
-
-            try {
-
-              const storedSession = await AsyncStorage.getItem('user_session');
-
-              if (!storedSession) return;
-
-              const { token } = JSON.parse(storedSession);
-
-
-
-              const targetSession = sessions.find((s) => s.session_id === sessionId);
-
-              const participanteId = targetSession?.participante_id;
-
-              if (!participanteId) {
-
-                Alert.alert("Error", "No se encontró el participante de la sesión");
-
-                return;
-
-              }
-
-
-
-const response = await fetch(`${API_BASE_URL}scenes?participantId=${participanteId}&tenantId=habA&sessionId=${sessionId}`,  {
-
-                method: 'DELETE',
-
-                headers: { 'Authorization': `Bearer ${token}` }
-
-              });
-
-
-
-              if (response.ok) {
-
-                Alert.alert("Éxito", "Sesión eliminada correctamente");
-
-                onRefresh();
-
-              } else {
-
-                Alert.alert("Error", "Error al eliminar en AWS");
-
-              }
-
-            } catch (error) {
-
-              console.error(error);
-
-              Alert.alert("Error", "Error de conexión");
-
-            }
-
-          }
-
-        }
-
-      ]
-
-    );
-
-  };
-
-
-
   const toggleAiBubble = (sessionId: string) => {
 
     if (expandedSession === sessionId) {
@@ -360,15 +459,187 @@ const response = await fetch(`${API_BASE_URL}scenes?participantId=${participante
 
   };
 
+  const toggleDifficulty = (sessionId: string, difficultyKey: string) => {
+    setExpandedDifficulty((current) =>
+      current?.sessionId === sessionId &&
+      current.difficultyKey === difficultyKey
+        ? null
+        : { sessionId, difficultyKey },
+    );
+  };
+
+  const handleDownloadReport = async (session: SessionData) => {
+    setReportingSessionId(session.session_id);
+    setReportError(null);
+    try {
+      await downloadSessionReport(session);
+    } catch (error) {
+      setReportError({
+        sessionId: session.session_id,
+        message:
+          error instanceof Error
+            ? error.message
+            : 'No se pudo generar el informe PDF.',
+      });
+    } finally {
+      setReportingSessionId(null);
+    }
+  };
+
+  const handleGenerateAiSummaries = async (session: SessionData) => {
+    setAiGenerationSessionId(session.session_id);
+    setAiGenerationError(null);
+    try {
+      const result = await generateSessionSummaries(session);
+      setGeneratedAiSummaries((current) => ({
+        ...current,
+        [session.session_id]: result,
+      }));
+    } catch (error) {
+      setAiGenerationError({
+        sessionId: session.session_id,
+        message:
+          error instanceof Error
+            ? error.message
+            : 'No se pudo generar el resumen con el modelo remoto.',
+      });
+    } finally {
+      setAiGenerationSessionId(null);
+    }
+  };
 
 
-  const totalSesiones = sessions.length;
+
+  const totalSesiones = allSessions.length;
 
   const scorePromedio = totalSesiones > 0 
 
-    ? Math.round(sessions.reduce((acc, s) => acc + (s.metricas?.score || 0), 0) / totalSesiones) 
+    ? Math.round(allSessions.reduce((acc, s) => acc + (s.metricas?.score || 0), 0) / totalSesiones) 
 
     : 0;
+
+  const handleCreateDemoProfile = () => {
+    const trimmed = newProfileName.trim();
+    if (!trimmed) return;
+    const assignedRole: UserRole = roleConfig.canManageGlobal
+      ? 'Admin Institución'
+      : newProfileRole === 'Auditor'
+        ? 'Auditor'
+        : 'Especialista';
+    const assignedCenter = roleConfig.canManageGlobal
+      ? newProfileCenter.trim() || 'Clínica Central'
+      : 'CESFAM Norte';
+    setDemoProfiles((current) => [
+      {
+        id: `p-${Date.now()}`,
+        name: trimmed,
+        role: assignedRole,
+        center: assignedCenter,
+        active: true,
+      },
+      ...current,
+    ]);
+    setNewProfileName('');
+    setShowProfileForm(false);
+  };
+
+  const toggleDemoProfileActive = (id: string) => {
+    setDemoProfiles((current) =>
+      current.map((p) => (p.id === id ? { ...p, active: !p.active } : p)),
+    );
+  };
+
+  const handleCreateDemoSession = () => {
+    const patient = newSessionPatient.trim() || `paciente-demo-${demoSessions.length + 1}`;
+    const sessionId = `demo-${Date.now()}`;
+    const sceneName =
+      newSessionScene === 'puzzle'
+        ? 'Biblioteca'
+        : newSessionScene === 'memory'
+          ? 'Memoria'
+          : 'Palomas';
+    const sampleRound: SessionRound =
+      newSessionScene === 'puzzle'
+        ? {
+            id: 'r-1',
+            status: 'completed',
+            activeTimeMs: 41000,
+            totalPieces: 6,
+            correctPlacements: 6,
+            incorrectPlacements: 1,
+            aidsUsed: 0,
+            cognitiveScore: null,
+          }
+        : newSessionScene === 'memory'
+          ? {
+              id: 'r-1',
+              status: 'completed',
+              activeTimeMs: 36000,
+              correctPairAttempts: 6,
+              incorrectPairAttempts: 2,
+              totalCards: 12,
+              pairsFound: 6,
+              totalPairs: 6,
+              aidsUsed: 1,
+              cognitiveScore: null,
+            }
+          : {
+              id: 'r-1',
+              status: 'completed',
+              actualPigeonCount: 5,
+              userPigeonCount: 5,
+              responseTimeMs: 2400,
+              pigeonsHiddenAt: new Date(Date.now() - 3200).toISOString(),
+              answerEnabledAt: new Date(Date.now() - 2600).toISOString(),
+              answerSubmittedAt: new Date().toISOString(),
+              cognitiveScore: null,
+            };
+
+    const sceneList: SessionScene[] = [
+      {
+        id: newSessionScene,
+        scenario_id: newSessionScene,
+        name: sceneName,
+        cognitiveScore: null,
+        difficulties: [
+          {
+            id: '0',
+            label: 'Nivel 1',
+            cognitiveScore: null,
+            rounds: [sampleRound],
+          },
+        ],
+      },
+    ];
+    const cognitiveScore = predictCognitivePerformance(sceneList);
+    sceneList[0].cognitiveScore = cognitiveScore;
+    sceneList[0].difficulties[0].cognitiveScore = cognitiveScore;
+
+    const created: SessionData = {
+      session_id: sessionId,
+      session_id_short: sessionId.slice(-6),
+      participante_id: patient,
+      fecha_inicio: new Date().toISOString(),
+      scene_config_id: newSessionScene,
+      duracion_seg: 240,
+      duracion_minutos: 4,
+      experiencia: sceneName,
+      dificultad: 'Nivel 1',
+      tag: 'Demo en vivo',
+      estado_ronda: 'completed',
+      metricas: {
+        score: cognitiveScore ? Math.round(cognitiveScore.estimatedScore0to100) : 0,
+        detalle_escenas: [],
+      },
+      cognitiveScore,
+      scenes: sceneList,
+      resumen_ia: null,
+    };
+
+    setDemoSessions((current) => [created, ...current]);
+    setNewSessionPatient('');
+    setShowSessionForm(false);
+  };
 
 
 
@@ -376,7 +647,7 @@ const response = await fetch(`${API_BASE_URL}scenes?participantId=${participante
 
 
 
-  const tabItems: TabItem[] = [
+  const allTabs: TabItem[] = [
 
     { key: 'Métricas', label: 'Métricas', iconActive: 'stats-chart', iconInactive: 'stats-chart-outline' },
 
@@ -385,6 +656,10 @@ const response = await fetch(`${API_BASE_URL}scenes?participantId=${participante
     { key: 'Costos y Nube', label: 'Costos/Nube', iconActive: 'cloudy', iconInactive: 'cloudy-outline' },
 
   ];
+
+  const tabItems: TabItem[] = allTabs.filter(
+    (item) => roleConfig.canViewCosts || item.key !== 'Costos y Nube',
+  );
 
 
 
@@ -486,6 +761,14 @@ const response = await fetch(`${API_BASE_URL}scenes?participantId=${participante
 
           </ScrollView>
 
+          <View style={styles.roleScopeBanner}>
+            <Ionicons name="shield-checkmark-outline" size={13} color="#7DD3FC" />
+            <Text style={styles.roleScopeText}>
+              <Text style={styles.roleScopeStrong}>{roleConfig.scope}: </Text>
+              {roleConfig.summary}
+            </Text>
+          </View>
+
         </View>
 
 
@@ -542,15 +825,132 @@ const response = await fetch(`${API_BASE_URL}scenes?participantId=${participante
 
               <View style={styles.infoBox}>
 
-                <Text style={styles.infoTitle}>Aislamiento Multi-tenant</Text>
+                <Text style={styles.infoTitle}>Modo de demostración Firebase</Text>
 
-                <Text style={styles.infoDetail}>Infraestructura: 100% Serverless AWS</Text>
+                <Text style={styles.infoDetail}>Datos consultados desde Firebase Firestore</Text>
 
-                <Text style={styles.infoDetail}>Seguridad: Aislamiento por Institución</Text>
+                <Text style={styles.infoDetail}>Solo lectura: las sesiones no se modifican</Text>
 
-                <Text style={styles.infoDetail}>Ley 21.719: Datos cifrados en DynamoDB y S3.</Text>
+                <Text style={styles.infoDetail}>El acceso a datos depende de las reglas de Firestore.</Text>
 
               </View>
+
+              {roleConfig.canManageProfiles ? (
+                <View style={styles.rbacCard}>
+                  <View style={styles.rbacHeaderRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.rbacTitle}>
+                        Gestión de Perfiles ({roleConfig.canManageGlobal ? 'Plataforma' : 'CESFAM Norte'})
+                      </Text>
+                      <Text style={styles.rbacSubtitle}>
+                        {roleConfig.canManageGlobal
+                          ? 'Crea y gestiona cuentas de Admin Institución por centro.'
+                          : 'Administra especialistas y auditores de tu centro.'}
+                      </Text>
+                    </View>
+                    <TouchableOpacity
+                      style={styles.rbacAddButton}
+                      onPress={() => setShowProfileForm((v) => !v)}
+                      activeOpacity={0.8}
+                    >
+                      <Ionicons name={showProfileForm ? 'close' : 'person-add-outline'} size={14} color="#DFF5FF" />
+                      <Text style={styles.rbacAddButtonText}>
+                        {showProfileForm ? 'Cerrar' : 'Nuevo'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {showProfileForm ? (
+                    <View style={styles.inlineFormBox}>
+                      <TextInput
+                        style={styles.inlineInput}
+                        placeholder="Nombre completo (ej. Dra. Laura Silva)"
+                        placeholderTextColor="#94A3B8"
+                        value={newProfileName}
+                        onChangeText={setNewProfileName}
+                      />
+                      {roleConfig.canManageGlobal ? (
+                        <TextInput
+                          style={styles.inlineInput}
+                          placeholder="CESFAM o Clínica"
+                          placeholderTextColor="#94A3B8"
+                          value={newProfileCenter}
+                          onChangeText={setNewProfileCenter}
+                        />
+                      ) : null}
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 4 }}>
+                        {(roleConfig.canManageGlobal
+                          ? (['Admin Institución'] as UserRole[])
+                          : (['Especialista', 'Auditor'] as UserRole[])
+                        ).map((roleOption) => {
+                          const selectedRole = roleConfig.canManageGlobal
+                            ? 'Admin Institución'
+                            : newProfileRole === 'Auditor'
+                              ? 'Auditor'
+                              : 'Especialista';
+                          return (
+                            <TouchableOpacity
+                              key={roleOption}
+                              style={[
+                                styles.miniRoleChip,
+                                selectedRole === roleOption && styles.miniRoleChipActive,
+                              ]}
+                              onPress={() => setNewProfileRole(roleOption)}
+                            >
+                              <Text style={styles.miniRoleChipText}>{roleOption}</Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </ScrollView>
+                      <TouchableOpacity
+                        style={styles.inlineSubmitButton}
+                        onPress={handleCreateDemoProfile}
+                        activeOpacity={0.85}
+                      >
+                        <Text style={styles.inlineSubmitText}>Crear perfil y asignar rol</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ) : null}
+
+                  {demoProfiles
+                    .filter((p) =>
+                      roleConfig.canManageGlobal
+                        ? p.role === 'Admin Institución'
+                        : p.center === 'CESFAM Norte' &&
+                          (p.role === 'Especialista' || p.role === 'Auditor'),
+                    )
+                    .map((profile) => (
+                      <View key={profile.id} style={styles.profileRow}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.profileName}>{profile.name}</Text>
+                          <Text style={styles.profileMeta}>
+                            {profile.role} · {profile.center}
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          style={[
+                            styles.profileStatusBadge,
+                            !profile.active && styles.profileStatusBadgeInactive,
+                          ]}
+                          onPress={() => toggleDemoProfileActive(profile.id)}
+                        >
+                          <Text style={styles.profileStatusText}>
+                            {profile.active ? 'Activo' : 'Suspendido'}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    ))}
+                </View>
+              ) : null}
+
+              {activeRole === 'Auditor' ? (
+                <View style={styles.rbacCard}>
+                  <Text style={styles.rbacTitle}>Panel de Auditoría · Solo lectura</Text>
+                  <Text style={styles.rbacSubtitle}>
+                    Puedes revisar métricas globales y exportar informes PDF individuales en la pestaña Sesiones VR. Las funciones de creación y edición permanecen bloqueadas para este rol.
+                  </Text>
+                </View>
+              ) : null}
 
             </View>
 
@@ -564,11 +964,64 @@ const response = await fetch(`${API_BASE_URL}scenes?participantId=${participante
 
             <View style={styles.tabContent}>
 
-              <Text style={styles.cardHeaderTitle}>
+              <View style={styles.sessionsToolbar}>
+                <Text style={[styles.cardHeaderTitle, { marginBottom: 0, flex: 1 }]}>
+                  Sesiones VR ({allSessions.length})
+                </Text>
+                {roleConfig.canCreateSessions ? (
+                  <TouchableOpacity
+                    style={styles.newSessionButton}
+                    onPress={() => setShowSessionForm((v) => !v)}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name={showSessionForm ? 'close' : 'add-circle-outline'} size={15} color="#DFF5FF" />
+                    <Text style={styles.newSessionButtonText}>
+                      {showSessionForm ? 'Cancelar' : 'Nueva sesión'}
+                    </Text>
+                  </TouchableOpacity>
+                ) : activeRole === 'Auditor' ? (
+                  <View style={styles.auditorBadge}>
+                    <Ionicons name="document-text-outline" size={12} color="#5EEAD4" />
+                    <Text style={styles.auditorBadgeText}>Solo lectura · PDF</Text>
+                  </View>
+                ) : null}
+              </View>
 
-                Registro de Sesiones (P001) ({sessions.length})
-
-              </Text>
+              {showSessionForm && roleConfig.canCreateSessions ? (
+                <View style={[styles.inlineFormBox, { marginBottom: 14 }]}>
+                  <Text style={styles.rbacTitle}>Registrar sesión rápida (Demo)</Text>
+                  <TextInput
+                    style={styles.inlineInput}
+                    placeholder="ID o nombre del paciente (ej. p-042)"
+                    placeholderTextColor="#94A3B8"
+                    value={newSessionPatient}
+                    onChangeText={setNewSessionPatient}
+                  />
+                  <View style={{ flexDirection: 'row', gap: 6, marginVertical: 4 }}>
+                    {(['puzzle', 'memory', 'pigeons'] as const).map((sceneKey) => (
+                      <TouchableOpacity
+                        key={sceneKey}
+                        style={[
+                          styles.miniRoleChip,
+                          newSessionScene === sceneKey && styles.miniRoleChipActive,
+                        ]}
+                        onPress={() => setNewSessionScene(sceneKey)}
+                      >
+                        <Text style={styles.miniRoleChipText}>
+                          {sceneKey === 'puzzle' ? 'Biblioteca' : sceneKey === 'memory' ? 'Memoria' : 'Palomas'}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <TouchableOpacity
+                    style={styles.inlineSubmitButton}
+                    onPress={handleCreateDemoSession}
+                    activeOpacity={0.85}
+                  >
+                    <Text style={styles.inlineSubmitText}>Crear sesión y evaluar con ML</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : null}
 
 
 
@@ -592,302 +1045,600 @@ const response = await fetch(`${API_BASE_URL}scenes?participantId=${participante
 
                 </View>
 
-              ) : sessions.length === 0 ? (
+              ) : allSessions.length === 0 ? (
 
                 <View style={styles.emptyCard}>
 
-                  <Text style={styles.emptyTitle}>Sin registros en DynamoDB</Text>
-
-                  <Text style={styles.emptySubtitle}>Inyecta una sesión para validar.</Text>
+                  <Text style={styles.emptyTitle}>Sin sesiones guardadas en Firestore</Text>
+                  <Text style={styles.emptySubtitle}>Cuando existan sesiones en Firebase, aparecerán aquí.</Text>
 
                 </View>
 
               ) : (
 
-                sessions.map((item: any, index: number) => {
-
-                  const isHard = Boolean(item.scene_config_id?.includes('HARD'));
-
-                  const scenes = parseSceneSummaries(item.metricas?.detalle_escenas);
-
+                allSessions.map((item: SessionData, index: number) => {
+                  const summaries = parseSceneSummaries(
+                    item.metricas.detalle_escenas,
+                  );
+                  const generatedSummaries = generatedAiSummaries[item.session_id];
                   const isExpanded = expandedSession === item.session_id;
-
-
+                  const sessionScore = item.cognitiveScore;
+                  const sessionState = sessionScore
+                    ? SCORE_STATES[sessionScore.category]
+                    : null;
+                  const sessionDate = item.timestamp
+                    ? new Date(item.timestamp)
+                    : null;
 
                   return (
-
                     <View
-
                       key={item.session_id || `session-${index}`}
-
-                      style={[styles.sessionCard, isExpanded && styles.sessionCardExpanded]}
-
+                      style={[
+                        styles.sessionCard,
+                        isExpanded && styles.sessionCardExpanded,
+                      ]}
                     >
-
-
-
-                      {/* Cabecera: ID, Tag, Botón IA, Basurero */}
-
                       <View style={styles.sessionHeader}>
-
-                        <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 }}>
-
-                          <Text 
-
-                            style={[styles.sessionCode, { flex: 0, marginRight: 8 }]} 
-
-                            numberOfLines={1} 
-
-                            ellipsizeMode="tail"
-
+                        <View style={styles.sessionIdentity}>
+                          <Text
+                            style={styles.sessionCode}
                           >
-
-                            {item.session_id}
-
+                            ID corto: {item.session_id_short}
                           </Text>
-
-
-
-                          {/* ETIQUETA DEL TAG */}
-
-                          {item.tag && (
-
-                            <View style={{ backgroundColor: 'rgba(56, 189, 248, 0.2)', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 10 }}>
-
-                              <Text style={{ color: '#38BDF8', fontSize: 10, fontWeight: 'bold' }}>
-
-                                {item.tag}
-
-                              </Text>
-
+                          {item.tag ? (
+                            <View style={styles.tagBadge}>
+                              <Text style={styles.tagText}>{item.tag}</Text>
                             </View>
-
-                          )}
-
+                          ) : null}
                         </View>
 
-
-
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-
+                        <View style={styles.sessionActions}>
+                          {roleConfig.canUseAi ? (
+                            <TouchableOpacity
+                              style={styles.aiCardButton}
+                              onPress={() => toggleAiBubble(item.session_id)}
+                              activeOpacity={0.8}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Ver resumen IA de la sesión ${item.session_id}`}
+                            >
+                              <Ionicons
+                                name="sparkles"
+                                size={14}
+                                color="#38BDF8"
+                              />
+                              <Text style={styles.aiCardButtonText}>IA</Text>
+                            </TouchableOpacity>
+                          ) : null}
                           <TouchableOpacity
-
-                            style={styles.aiCardButton}
-
-                            onPress={() => toggleAiBubble(item.session_id)}
-
+                            style={[
+                              styles.pdfButton,
+                              reportingSessionId === item.session_id &&
+                                styles.pdfButtonDisabled,
+                            ]}
+                            onPress={() => handleDownloadReport(item)}
+                            disabled={reportingSessionId !== null}
                             activeOpacity={0.8}
-
                             accessibilityRole="button"
-
-                            accessibilityLabel={`Ver análisis IA de la sesión ${item.session_id}`}
-
+                            accessibilityLabel={`Descargar informe PDF de la sesión ${item.session_id}`}
                           >
-
-                            <Ionicons name="sparkles" size={14} color="#38BDF8" />
-
-                            <Text style={styles.aiCardButtonText}>IA</Text>
-
+                            {reportingSessionId === item.session_id ? (
+                              <ActivityIndicator size="small" color="#DFF5FF" />
+                            ) : (
+                              <Ionicons
+                                name="document-text-outline"
+                                size={14}
+                                color="#DFF5FF"
+                              />
+                            )}
+                            <Text style={styles.pdfButtonText}>
+                              {reportingSessionId === item.session_id
+                                ? 'Creando'
+                                : 'PDF'}
+                            </Text>
                           </TouchableOpacity>
-
-                          <TouchableOpacity onPress={() => handleDeleteSession(item.session_id)}>
-
-                            <Ionicons name="trash-outline" size={20} color="#EF4444" />
-
-                          </TouchableOpacity>
-
                         </View>
-
                       </View>
 
-
-
-                      {/* Badge verde */}
-
-                      <View style={{ flexDirection: 'row', marginBottom: 8, marginTop: 4 }}>
-
-                        <Text style={[styles.badge, isHard ? styles.badgeHard : styles.badgeEasy]}>
-
-                          {item.scene_config_id || 'Nivel Base'}
-
+                      <Text selectable style={styles.sessionFullId}>
+                        ID completo: {item.session_id}
+                      </Text>
+                      {reportError?.sessionId === item.session_id ? (
+                        <Text style={styles.reportErrorText}>
+                          {reportError.message}
                         </Text>
+                      ) : null}
 
+                      <Text style={styles.sessionSubText}>
+                        Experiencias: {item.experiencia || 'N/A'}
+                      </Text>
+                      <Text style={styles.sessionSubText}>
+                        Duración: {item.duracion_seg} segundos
+                      </Text>
+                      <Text style={styles.sessionSubText}>
+                        Participante: {item.participante_id}
+                      </Text>
+
+                      <View style={styles.modelScoreRow}>
+                        <View style={styles.modelScoreContent}>
+                          <Text style={styles.modelScoreTitle}>
+                            Puntaje cognitivo global
+                          </Text>
+                          <Text style={styles.modelScoreValue}>
+                            {sessionScore
+                              ? `${sessionScore.estimatedScore0to100}/100`
+                              : 'Sin datos'}
+                          </Text>
+                        </View>
+                        <View
+                          style={[
+                            styles.scoreStateBadge,
+                            {
+                              backgroundColor:
+                                sessionState?.background ?? 'rgba(148, 163, 184, 0.18)',
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.scoreStateText,
+                              { color: sessionState?.color ?? '#CBD5E1' },
+                            ]}
+                          >
+                            {sessionState?.label ?? 'SIN DATOS'}
+                          </Text>
+                        </View>
                       </View>
 
+                      {sessionScore ? (
+                        <View style={styles.modelNote}>
+                          <Text style={styles.modelNoteText}>
+                            Modelo {sessionScore.modelVersion} · {sessionScore.dataCompleteness.total_rounds} ronda(s) · escenas con datos {sessionScore.dataCompleteness.scenes_present.length}/3
+                          </Text>
+                          <Text style={styles.modelNoteText}>
+                            Probabilidades: esperado {formatProbability(sessionScore.probabilities.expected)} · leve {formatProbability(sessionScore.probabilities.mild)} · significativo {formatProbability(sessionScore.probabilities.significant)}
+                          </Text>
+                        </View>
+                      ) : null}
 
+                      {(() => {
+                        const mlDiagnostic = buildMlDiagnostic(
+                          sessionScore,
+                          item.scenes,
+                        );
+                        return mlDiagnostic ? (
+                          <View style={styles.mlDiagnosticCard}>
+                            <Text style={styles.mlDiagnosticTitle}>
+                              Diagnóstico orientativo (ML)
+                            </Text>
+                            <Text style={styles.mlDiagnosticText}>
+                              {mlDiagnostic}
+                            </Text>
+                          </View>
+                        ) : null;
+                      })()}
 
-                      <Text style={styles.sessionSubText}>Experiencia: {item.experiencia || 'N/A'}</Text>
+                      <Text style={styles.hierarchyTitle}>Escenas y niveles</Text>
+                      {item.scenes.length === 0 ? (
+                        <Text style={styles.noMetricsText}>
+                          Esta sesión no tiene escenas ni niveles registrados.
+                        </Text>
+                      ) : (
+                        item.scenes.map((scene: SessionScene) => {
+                          const sceneState = scene.cognitiveScore
+                            ? SCORE_STATES[scene.cognitiveScore.category]
+                            : null;
+                          const sceneRoundCount = scene.difficulties.reduce(
+                            (total, difficulty) => total + difficulty.rounds.length,
+                            0,
+                          );
 
-                      <Text style={styles.sessionSubText}>Duración: {item.duracion_seg ?? 0} segundos</Text>
-
-
-
-                      {item.metricas?.score !== undefined && (
-
-                        <Text style={styles.scoreText}>Puntaje Cognitivo: {item.metricas.score} pts</Text>
-
-                      )}
-
-
-
-                      {/* BURBUJA IA SOBREPUESTA: flota sobre la sesión sin modificar su altura */}
-
-                      {isExpanded && (
-
-                        <Animated.View
-
-                          style={[
-
-                            styles.inlineBubbleContainer,
-
-                            {
-
-                              opacity: bubbleAnim,
-
-                              transform: [
-
-                                { translateY: bubbleAnim.interpolate({ inputRange: [0, 1], outputRange: [12, 0] }) },
-
-                                { scale: bubbleAnim.interpolate({ inputRange: [0, 1], outputRange: [0.96, 1] }) },
-
-                              ],
-
-                            },
-
-                          ]}
-
-                        >
-
-                          <View style={styles.inlineBubbleArrow} />
-
-
-
-                          <View style={styles.inlineBubbleContent}>
-
-                            <View style={styles.bubbleHeader}>
-
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-
-                                <Ionicons name="sparkles" size={16} color="#38BDF8" />
-
-                                <Text style={styles.bubbleTitle}>Análisis Clínico IA</Text>
-
+                          return (
+                            <View key={scene.id} style={styles.sceneCard}>
+                              <View style={styles.sceneHeader}>
+                                <View style={styles.sceneHeading}>
+                                  <Text style={styles.sceneTitle}>
+                                    {sceneIcon(scene.id)} {scene.name}
+                                  </Text>
+                                  <Text style={styles.sceneSubText}>
+                                    {sceneRoundCount} ronda(s)
+                                  </Text>
+                                </View>
+                                <View style={styles.sceneScore}>
+                                  <Text style={styles.sceneScoreValue}>
+                                    {scene.cognitiveScore
+                                      ? `${scene.cognitiveScore.estimatedScore0to100}/100`
+                                      : '—'}
+                                  </Text>
+                                  <Text
+                                    style={[
+                                      styles.sceneScoreState,
+                                      { color: sceneState?.color ?? '#CBD5E1' },
+                                    ]}
+                                  >
+                                    {sceneState?.label ?? 'SIN DATOS'}
+                                  </Text>
+                                </View>
                               </View>
 
-                              <TouchableOpacity onPress={() => toggleAiBubble(item.session_id)}>
+                              {scene.difficulties.length === 0 ? (
+                                <Text style={styles.noMetricsText}>
+                                  No hay niveles registrados para esta escena.
+                                </Text>
+                              ) : (
+                                scene.difficulties.map(
+                                  (difficulty: SessionDifficulty) => {
+                                    const difficultyKey = `${scene.id}:${difficulty.id}`;
+                                    const isLevelExpanded =
+                                      expandedDifficulty?.sessionId ===
+                                        item.session_id &&
+                                      expandedDifficulty.difficultyKey ===
+                                        difficultyKey;
+                                    const levelState = difficulty.cognitiveScore
+                                      ? SCORE_STATES[
+                                          difficulty.cognitiveScore.category
+                                        ]
+                                      : null;
 
-                                <Ionicons name="close" size={18} color="#94A3B8" />
+                                    return (
+                                      <View
+                                        key={difficultyKey}
+                                        style={styles.difficultyGroup}
+                                      >
+                                        <TouchableOpacity
+                                          style={[
+                                            styles.difficultyButton,
+                                            isLevelExpanded &&
+                                              styles.difficultyButtonSelected,
+                                          ]}
+                                          onPress={() =>
+                                            toggleDifficulty(
+                                              item.session_id,
+                                              difficultyKey,
+                                            )
+                                          }
+                                          activeOpacity={0.75}
+                                          accessibilityRole="button"
+                                          accessibilityLabel={`Ver métricas de ${scene.name}, ${difficulty.label}`}
+                                          accessibilityState={{
+                                            expanded: isLevelExpanded,
+                                          }}
+                                        >
+                                          <View style={styles.difficultyHeading}>
+                                            <Text style={styles.difficultyTitle}>
+                                              {difficulty.label}
+                                            </Text>
+                                            <Text style={styles.difficultySubText}>
+                                              {difficulty.rounds.length} ronda(s)
+                                              {difficulty.cognitiveScore
+                                                ? ` · ${difficulty.cognitiveScore.estimatedScore0to100}/100`
+                                                : ''}
+                                            </Text>
+                                          </View>
+                                          <View style={styles.difficultyStatus}>
+                                            <Text
+                                              style={[
+                                                styles.sceneScoreState,
+                                                {
+                                                  color:
+                                                    levelState?.color ??
+                                                    '#CBD5E1',
+                                                },
+                                              ]}
+                                            >
+                                              {levelState?.label ?? 'SIN DATOS'}
+                                            </Text>
+                                            <Ionicons
+                                              name={
+                                                isLevelExpanded
+                                                  ? 'chevron-up'
+                                                  : 'chevron-down'
+                                              }
+                                              size={17}
+                                              color="#BFE8FF"
+                                            />
+                                          </View>
+                                        </TouchableOpacity>
 
+                                        {isLevelExpanded ? (
+                                          <View style={styles.levelDetails}>
+                                            {difficulty.cognitiveScore ? (
+                                              <Text style={styles.modelNoteText}>
+                                                Probabilidades del nivel: esperado {formatProbability(difficulty.cognitiveScore.probabilities.expected)} · leve {formatProbability(difficulty.cognitiveScore.probabilities.mild)} · significativo {formatProbability(difficulty.cognitiveScore.probabilities.significant)}
+                                              </Text>
+                                            ) : null}
+
+                                            {difficulty.rounds.length === 0 ? (
+                                              <Text style={styles.noMetricsText}>
+                                                No hay métricas de rondas para este nivel.
+                                              </Text>
+                                            ) : (
+                                              difficulty.rounds.map(
+                                                (
+                                                  round: SessionRound,
+                                                  roundIndex: number,
+                                                ) => {
+                                                  const breakdown =
+                                                    estimateRoundBreakdown(
+                                                      scene.id,
+                                                      round,
+                                                    );
+                                                  const status = round.status
+                                                    ? String(round.status)
+                                                    : 'Estado no registrado';
+
+                                                  return (
+                                                    <View
+                                                      key={round.id}
+                                                      style={styles.roundMetricCard}
+                                                    >
+                                                      <View style={styles.roundHeader}>
+                                                        <Text style={styles.roundTitle}>
+                                                          Ronda {roundIndex + 1}
+                                                        </Text>
+                                                        <Text style={styles.roundStatus}>
+                                                          {status}
+                                                        </Text>
+                                                      </View>
+                                                      <Text style={styles.roundId}>
+                                                        ID: {round.id}
+                                                      </Text>
+                                                      <View style={styles.roundMetrics}>
+                                                        <Text style={styles.roundMetricText}>
+                                                          {breakdown.goodLabel}: {breakdown.goodHits ?? 'No registrado'}
+                                                        </Text>
+                                                        <Text style={styles.roundMetricText}>
+                                                          {breakdown.badLabel}: {breakdown.badHits ?? 'No registrado'}
+                                                        </Text>
+                                                        <Text style={styles.roundMetricText}>
+                                                          {scene.id === 'pigeons' ? 'Tiempo de respuesta exacta' : 'Tiempo estimado en aciertos'}: {breakdown.goodTimeSeconds === null ? 'No disponible' : `${breakdown.goodTimeSeconds.toFixed(1)} s`}
+                                                        </Text>
+                                                        <Text style={styles.roundMetricText}>
+                                                          {scene.id === 'pigeons' ? 'Tiempo de respuesta inexacta' : 'Tiempo estimado en errores'}: {breakdown.badTimeSeconds === null ? 'No disponible' : `${breakdown.badTimeSeconds.toFixed(1)} s`}
+                                                        </Text>
+                                                      </View>
+                                                      <View style={styles.roundMetrics}>
+                                                        {ROUND_METRICS[scene.id]?.map(
+                                                          ({ key, label }) => {
+                                                            const value =
+                                                              getRoundValue(
+                                                                round,
+                                                                key,
+                                                              );
+                                                            if (
+                                                              value === undefined ||
+                                                              value === null
+                                                            ) {
+                                                              return null;
+                                                            }
+                                                            return (
+                                                              <Text
+                                                                key={key}
+                                                                style={styles.roundMetricText}
+                                                              >
+                                                                {label}:{' '}
+                                                                {displayMetric(
+                                                                  value,
+                                                                  key,
+                                                                )}
+                                                              </Text>
+                                                            );
+                                                          },
+                                                        )}
+                                                      </View>
+                                                    </View>
+                                                  );
+                                                },
+                                              )
+                                            )}
+                                            <Text style={styles.estimateDisclaimer}>
+                                              En Puzzle y Memoria los tiempos se estiman distribuyendo el tiempo activo según los aciertos y errores; Palomas utiliza el tiempo de respuesta registrado.
+                                            </Text>
+                                          </View>
+                                        ) : null}
+                                      </View>
+                                    );
+                                  },
+                                )
+                              )}
+                            </View>
+                          );
+                        })
+                      )}
+
+                      <Text style={styles.modelDisclaimer}>
+                        Puntaje demostrativo entrenado con datos simulados; no constituye diagnóstico clínico.
+                      </Text>
+
+                      {isExpanded ? (
+                        <Animated.View
+                          style={[
+                            styles.inlineBubbleContainer,
+                            {
+                              opacity: bubbleAnim,
+                              transform: [
+                                {
+                                  translateY: bubbleAnim.interpolate({
+                                    inputRange: [0, 1],
+                                    outputRange: [12, 0],
+                                  }),
+                                },
+                                {
+                                  scale: bubbleAnim.interpolate({
+                                    inputRange: [0, 1],
+                                    outputRange: [0.96, 1],
+                                  }),
+                                },
+                              ],
+                            },
+                          ]}
+                        >
+                          <View style={styles.inlineBubbleArrow} />
+                          <View style={styles.inlineBubbleContent}>
+                            <View style={styles.bubbleHeader}>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                }}
+                              >
+                                <Ionicons
+                                  name="sparkles"
+                                  size={16}
+                                  color="#38BDF8"
+                                />
+                                <Text style={styles.bubbleTitle}>
+                                  Resumen IA
+                                </Text>
+                              </View>
+                              <TouchableOpacity
+                                onPress={() =>
+                                  toggleAiBubble(item.session_id)
+                                }
+                                accessibilityRole="button"
+                                accessibilityLabel="Cerrar resumen IA"
+                              >
+                                <Ionicons
+                                  name="close"
+                                  size={18}
+                                  color="#94A3B8"
+                                />
                               </TouchableOpacity>
-
                             </View>
 
+                            <TouchableOpacity
+                              style={[
+                                styles.remoteAiButton,
+                                aiGenerationSessionId !== null &&
+                                  styles.remoteAiButtonDisabled,
+                              ]}
+                              onPress={() => handleGenerateAiSummaries(item)}
+                              disabled={aiGenerationSessionId !== null}
+                              activeOpacity={0.8}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Generar resumen IA para la sesión ${item.session_id}`}
+                            >
+                              {aiGenerationSessionId === item.session_id ? (
+                                <ActivityIndicator size="small" color="#DFF5FF" />
+                              ) : (
+                                <Ionicons name="sparkles" size={14} color="#DFF5FF" />
+                              )}
+                              <Text style={styles.remoteAiButtonText}>
+                                {aiGenerationSessionId === item.session_id
+                                  ? 'Generando resumen…'
+                                  : 'Generar resumen'}
+                              </Text>
+                            </TouchableOpacity>
+                            {aiGenerationError?.sessionId === item.session_id ? (
+                              <Text style={styles.reportErrorText}>
+                                {aiGenerationError.message}
+                              </Text>
+                            ) : null}
 
-
-                            {scenes.length > 0 ? (
-
-                              scenes.map((escena: any, idx: number) => {
-
-                                const summary = getSummaryText(escena);
-
-                                const isReady = isSummaryReady(summary);
-
-
-
-                                return (
-
-                                  <View
-
-                                    key={`${item.session_id}-escena-${idx}`}
-
-                                    style={styles.bubbleSceneCard}
-
-                                  >
-
-                                    <Text style={styles.bubbleSceneTitle}>
-
-                                      {escena.escena === 'puzzle' ? '🧩 Puzzle' :
-
-                                       escena.escena === 'memory' ? '🃏 Memoria' : '🕊️ Palomas'}
-
+                            {generatedSummaries ? (
+                              <>
+                                {generatedSummaries.sessionSummary ? (
+                                  <View style={styles.sessionSynthesisCard}>
+                                    <Text style={styles.sessionSynthesisTitle}>
+                                      Diagnóstico y síntesis (IA + ML)
                                     </Text>
-
-                                    <Text
-
-                                      style={[
-
-                                        styles.bubbleSceneText,
-
-                                        !isReady && styles.bubblePendingText,
-
-                                      ]}
-
-                                    >
-
-                                      {getSummaryDisplayText(summary)}
-
+                                    <Text style={styles.sessionSynthesisText}>
+                                      {generatedSummaries.sessionSummary}
                                     </Text>
-
                                   </View>
-
+                                ) : null}
+                                {generatedSummaries.summaries.map((summary, summaryIndex) => (
+                                  <View
+                                    key={`${item.session_id}-remote-summary-${summaryIndex}`}
+                                    style={styles.bubbleSceneCard}
+                                  >
+                                    <Text style={styles.bubbleSceneTitle}>
+                                      {sceneIcon(summary.sceneId)} {summary.sceneName} · {summary.difficulty}
+                                    </Text>
+                                    <Text style={styles.bubbleSceneText}>
+                                      {summary.summary}
+                                    </Text>
+                                    {summary.source === 'deterministic_fallback' ? (
+                                      <Text style={styles.bubbleSourceNote}>
+                                        Se mostró la descripción segura de respaldo porque la respuesta del modelo no coincidió con la referencia.
+                                      </Text>
+                                    ) : null}
+                                  </View>
+                                ))}
+                                {generatedSummaries.skippedRounds > 0 ? (
+                                  <Text style={styles.bubbleSourceNote}>
+                                    {generatedSummaries.skippedRounds} ronda(s) se omitieron por métricas incompletas.
+                                  </Text>
+                                ) : null}
+                              </>
+                            ) : summaries.length > 0 ? (
+                              summaries.map((sceneSummary, summaryIndex) => {
+                                const summary = getSummaryText(sceneSummary);
+                                const isReady = isSummaryReady(summary);
+                                const sceneId = String(
+                                  sceneSummary.escena ?? 'scene',
                                 );
 
+                                return (
+                                  <View
+                                    key={`${item.session_id}-summary-${summaryIndex}`}
+                                    style={styles.bubbleSceneCard}
+                                  >
+                                    <Text style={styles.bubbleSceneTitle}>
+                                      {sceneIcon(sceneId)} {sceneId}
+                                    </Text>
+                                    <Text
+                                      style={[
+                                        styles.bubbleSceneText,
+                                        !isReady && styles.bubblePendingText,
+                                      ]}
+                                    >
+                                      {getSummaryDisplayText(summary)}
+                                    </Text>
+                                  </View>
+                                );
                               })
-
                             ) : (
-
                               <View style={styles.bubbleSceneCard}>
-
-                                <Text style={styles.bubbleSceneTitle}>Sin escenas registradas</Text>
-
-                                <Text style={[styles.bubbleSceneText, styles.bubblePendingText]}>
-
-                                  Aún no hay datos de escenas para esta sesión. El análisis
-
-                                  aparecerá cuando estén disponibles.
-
+                                <Text style={styles.bubbleSceneTitle}>
+                                  Sin resúmenes registrados
                                 </Text>
-
+                                <Text
+                                  style={[
+                                    styles.bubbleSceneText,
+                                    styles.bubblePendingText,
+                                  ]}
+                                >
+                                  Aún no hay resúmenes IA asociados a esta sesión.
+                                </Text>
                               </View>
-
                             )}
 
-
-
                             <Text style={styles.bubbleDisclaimer}>
-
-                              * Análisis descriptivo. No constituye diagnóstico médico.
-
+                              Análisis descriptivo; no constituye diagnóstico médico.
                             </Text>
-
                           </View>
-
                         </Animated.View>
-
-                      )}
-
-
+                      ) : null}
 
                       <View style={styles.sessionFooter}>
-
-                        <Text style={styles.sessionStatus}>Participante: {item.participante_id}</Text>
-
-                        <Text style={styles.sessionDate}>
-
-                          📅 {new Date(item.timestamp || Date.now()).toLocaleString('es-CL', { 
-
-                            day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' 
-
-                          })}
-
+                        <Text style={styles.sessionStatus}>
+                          Participante: {item.participante_id}
                         </Text>
-
+                        <Text style={styles.sessionDate}>
+                          {sessionDate &&
+                          !Number.isNaN(sessionDate.getTime())
+                            ? `📅 ${sessionDate.toLocaleString('es-CL', {
+                                day: '2-digit',
+                                month: 'short',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}`
+                            : 'Fecha no disponible'}
+                        </Text>
                       </View>
-
                     </View>
-
                   );
-
                 })
 
               )}
@@ -910,11 +1661,11 @@ const response = await fetch(`${API_BASE_URL}scenes?participantId=${participante
 
               <View style={styles.costCard}>
 
-                <Text style={styles.costTitle}>Costo Estimado por Sesión</Text>
+                <Text style={styles.costTitle}>Costos de Firebase</Text>
 
-                <Text style={styles.costAmount}>$0.000011 USD</Text>
+                <Text style={styles.costAmount}>Según uso</Text>
 
-                <Text style={styles.costDescription}>Basado en el pricing de AWS (Lambda + SQS + DynamoDB + S3 + API Gateway).</Text>
+                <Text style={styles.costDescription}>El costo real depende del plan y de las lecturas, almacenamiento y transferencia de Firestore.</Text>
 
               </View>
 
@@ -922,17 +1673,17 @@ const response = await fetch(`${API_BASE_URL}scenes?participantId=${participante
 
               <View style={styles.costCard}>
 
-                <Text style={styles.costTitle}>Costo Acumulado de Infraestructura</Text>
+                <Text style={styles.costTitle}>Estimación de esta demostración</Text>
 
                 <Text style={styles.costAmount}>
 
-                  ${(totalSesiones * 0.000011).toFixed(6)} USD
+                  No disponible
 
                 </Text>
 
                 <Text style={styles.costDescription}>
 
-                  Calculado sobre las {totalSesiones} sesiones registradas en tu base de datos.
+                  Esta integración temporal no calcula costos acumulados.
 
                 </Text>
 
@@ -1053,11 +1804,55 @@ const styles = StyleSheet.create({
   sessionCard: { position: 'relative', backgroundColor: 'rgba(19, 65, 108, 0.88)', padding: 18, borderRadius: 24, marginBottom: 15, borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.34)', overflow: 'hidden', shadowColor: '#00152F', shadowOffset: { width: 0, height: 7 }, shadowOpacity: 0.20, shadowRadius: 14, elevation: 4 },
   sessionCardExpanded: { zIndex: 100, elevation: 20 },
   sessionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  sessionCode: { fontSize: 14, fontWeight: '800', color: '#E3EEF6', flex: 1, marginRight: 8 },
+  sessionIdentity: { flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0, marginRight: 8 },
+  sessionCode: { fontSize: 12, fontWeight: '800', color: '#E3EEF6', flex: 1, marginRight: 8 },
+  sessionActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  sessionFullId: { color: '#9CCCE7', fontSize: 10, lineHeight: 15, fontFamily: 'monospace', marginTop: 5 },
+  reportErrorText: { color: '#FDA4AF', fontSize: 10, lineHeight: 15, marginTop: 5 },
+  tagBadge: { backgroundColor: 'rgba(56, 189, 248, 0.20)', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 10 },
+  tagText: { color: '#38BDF8', fontSize: 10, fontWeight: 'bold' },
   badge: { paddingHorizontal: 9, paddingVertical: 4, borderRadius: 12, fontSize: 10, fontWeight: '800' },
   badgeEasy: { backgroundColor: 'rgba(16, 185, 129, 0.24)', color: '#8AF0D0' },
   badgeHard: { backgroundColor: 'rgba(251, 113, 133, 0.24)', color: '#FFD0D8' },
   sessionSubText: { fontSize: 12, color: '#D5E5F2', marginTop: 5, lineHeight: 17 },
+  modelScoreRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginTop: 12, padding: 12, borderRadius: 15, backgroundColor: 'rgba(3, 25, 53, 0.50)', borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.22)' },
+  modelScoreContent: { flex: 1 },
+  modelScoreTitle: { color: '#D5E5F2', fontSize: 11, fontWeight: '700' },
+  modelScoreValue: { color: '#5EEAD4', fontSize: 20, fontWeight: '800', marginTop: 3 },
+  scoreStateBadge: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 12, alignItems: 'center' },
+  scoreStateText: { fontSize: 10, fontWeight: '900', letterSpacing: 0.35 },
+  modelNote: { marginTop: 7, gap: 3 },
+  modelNoteText: { color: '#C5D9E9', fontSize: 10, lineHeight: 15 },
+  mlDiagnosticCard: { marginTop: 10, padding: 11, borderRadius: 13, backgroundColor: 'rgba(12, 46, 82, 0.65)', borderWidth: 1, borderColor: 'rgba(125, 211, 252, 0.28)' },
+  mlDiagnosticTitle: { color: '#BAE6FD', fontSize: 11, fontWeight: '800', marginBottom: 4 },
+  mlDiagnosticText: { color: '#DCE7F0', fontSize: 11, lineHeight: 16 },
+  hierarchyTitle: { color: '#E3EEF6', fontSize: 14, fontWeight: '800', marginTop: 15, marginBottom: 8 },
+  sceneCard: { backgroundColor: 'rgba(4, 33, 65, 0.52)', borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.24)', borderRadius: 17, padding: 11, marginTop: 8 },
+  sceneHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingBottom: 8 },
+  sceneHeading: { flex: 1 },
+  sceneTitle: { color: '#E3EEF6', fontSize: 13, fontWeight: '800' },
+  sceneSubText: { color: '#BFD4E7', fontSize: 10, marginTop: 3 },
+  sceneScore: { alignItems: 'flex-end' },
+  sceneScoreValue: { color: '#DCE7F0', fontSize: 12, fontWeight: '800' },
+  sceneScoreState: { fontSize: 9, fontWeight: '900', marginTop: 2 },
+  difficultyGroup: { marginTop: 6 },
+  difficultyButton: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, minHeight: 52, paddingHorizontal: 10, paddingVertical: 8, backgroundColor: 'rgba(60, 110, 153, 0.30)', borderRadius: 12, borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.18)' },
+  difficultyButtonSelected: { backgroundColor: 'rgba(35, 122, 176, 0.38)', borderColor: 'rgba(125, 211, 252, 0.65)' },
+  difficultyHeading: { flex: 1 },
+  difficultyTitle: { color: '#E3EEF6', fontSize: 12, fontWeight: '800' },
+  difficultySubText: { color: '#C5D9E9', fontSize: 10, marginTop: 3 },
+  difficultyStatus: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  levelDetails: { paddingHorizontal: 7, paddingTop: 8, paddingBottom: 3 },
+  roundMetricCard: { backgroundColor: 'rgba(2, 18, 39, 0.45)', borderRadius: 11, padding: 9, marginTop: 7, borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.16)' },
+  roundHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
+  roundTitle: { color: '#E3EEF6', fontSize: 11, fontWeight: '800' },
+  roundStatus: { color: '#BAE6FD', fontSize: 9, fontWeight: '700', textTransform: 'capitalize' },
+  roundId: { color: '#94A3B8', fontSize: 9, marginTop: 2 },
+  roundMetrics: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 7 },
+  roundMetricText: { color: '#C5D9E9', fontSize: 10, lineHeight: 15, flexBasis: '47%' },
+  estimateDisclaimer: { color: '#AFC4D7', fontSize: 9, lineHeight: 13, fontStyle: 'italic', marginTop: 8 },
+  modelDisclaimer: { color: '#AFC4D7', fontSize: 9, lineHeight: 13, fontStyle: 'italic', textAlign: 'center', marginTop: 12 },
+  noMetricsText: { color: '#BFD4E7', fontSize: 10, lineHeight: 15, paddingVertical: 5 },
   sessionFooter: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginTop: 11, paddingTop: 10, borderTopWidth: 1, borderTopColor: 'rgba(205, 230, 250, 0.24)' },
   sessionStatus: { flex: 1, flexShrink: 1, fontSize: 10.5, lineHeight: 15, color: '#BFE8FF', fontWeight: '600', marginRight: 10 },
   sessionDate: { width: 104, flexShrink: 0, fontSize: 10.5, lineHeight: 15, color: '#D0E2F1', textAlign: 'right' },
@@ -1072,6 +1867,9 @@ const styles = StyleSheet.create({
   navLabelActive: { color: '#DCE7F0', fontWeight: '800' },
   aiCardButton: { flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(56, 153, 207, 0.30)', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 12, borderWidth: 1, borderColor: 'rgba(170, 220, 250, 0.38)', gap: 4 },
   aiCardButtonText: { color: '#E2F5FF', fontWeight: '800', fontSize: 12 },
+  pdfButton: { flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(20, 145, 145, 0.35)', paddingHorizontal: 9, paddingVertical: 6, borderRadius: 12, borderWidth: 1, borderColor: 'rgba(153, 246, 228, 0.38)', gap: 4 },
+  pdfButtonDisabled: { opacity: 0.65 },
+  pdfButtonText: { color: '#DFF5FF', fontWeight: '800', fontSize: 11 },
   inlineBubbleContainer: { position: 'absolute', top: 42, right: 0, width: '92%', zIndex: 1000, elevation: 24 },
   inlineBubbleArrow: { position: 'absolute', top: -7, right: 28, width: 14, height: 14, backgroundColor: '#123F69', transform: [{ rotate: '45deg' }], borderTopWidth: 1, borderLeftWidth: 1, borderColor: 'rgba(190, 225, 255, 0.48)', zIndex: 2 },
   inlineBubbleContent: { backgroundColor: 'rgba(12, 48, 83, 0.99)', borderRadius: 21, borderTopRightRadius: 8, padding: 14, borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.42)', shadowColor: '#00152F', shadowOffset: { width: 0, height: 7 }, shadowOpacity: 0.30, shadowRadius: 16, elevation: 8, zIndex: 1 },
@@ -1080,6 +1878,40 @@ const styles = StyleSheet.create({
   bubbleSceneCard: { backgroundColor: 'rgba(75, 132, 177, 0.22)', padding: 11, borderRadius: 13, marginBottom: 9, borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.25)' },
   bubbleSceneTitle: { color: '#D4E8F7', fontSize: 11, fontWeight: '800', marginBottom: 5 },
   bubbleSceneText: { color: '#DCE7F0', fontSize: 12, lineHeight: 18 },
+  remoteAiButton: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, minHeight: 42, paddingHorizontal: 12, paddingVertical: 9, borderRadius: 12, marginBottom: 10, backgroundColor: 'rgba(20, 145, 145, 0.35)', borderWidth: 1, borderColor: 'rgba(153, 246, 228, 0.38)' },
+  remoteAiButtonDisabled: { opacity: 0.65 },
+  remoteAiButtonText: { color: '#DFF5FF', fontSize: 11, fontWeight: '800', textAlign: 'center', flexShrink: 1 },
+  bubbleSourceNote: { color: '#BFD4E7', fontSize: 9, lineHeight: 13, fontStyle: 'italic', marginTop: 5 },
   bubblePendingText: { color: '#C5D9E9', fontStyle: 'italic' },
   bubbleDisclaimer: { color: '#C0D5E7', fontSize: 10, fontStyle: 'italic', textAlign: 'center', marginTop: 5 },
+  roleScopeBanner: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 10, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 10, backgroundColor: 'rgba(14, 116, 144, 0.22)', borderWidth: 1, borderColor: 'rgba(125, 211, 252, 0.25)' },
+  roleScopeText: { color: '#CBD5E1', fontSize: 11, flex: 1, lineHeight: 15 },
+  roleScopeStrong: { color: '#7DD3FC', fontWeight: '800' },
+  rbacCard: { marginTop: 16, backgroundColor: 'rgba(19, 65, 108, 0.78)', borderRadius: 20, padding: 16, borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.28)' },
+  rbacHeaderRow: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10, marginBottom: 10 },
+  rbacTitle: { color: '#E3EEF6', fontSize: 13.5, fontWeight: '800' },
+  rbacSubtitle: { color: '#BFD4E7', fontSize: 11, lineHeight: 16, marginTop: 3 },
+  rbacAddButton: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 11, backgroundColor: 'rgba(31, 139, 202, 0.45)', borderWidth: 1, borderColor: 'rgba(125, 211, 252, 0.5)' },
+  rbacAddButtonText: { color: '#DFF5FF', fontSize: 11, fontWeight: '800' },
+  inlineFormBox: { backgroundColor: 'rgba(4, 28, 56, 0.68)', borderRadius: 14, padding: 12, marginBottom: 10, borderWidth: 1, borderColor: 'rgba(125, 211, 252, 0.28)', gap: 8 },
+  inlineInput: { backgroundColor: 'rgba(15, 23, 42, 0.65)', color: '#F1F5F9', fontSize: 12, paddingHorizontal: 11, paddingVertical: 8, borderRadius: 10, borderWidth: 1, borderColor: 'rgba(148, 163, 184, 0.35)' },
+  miniRoleChip: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 10, backgroundColor: 'rgba(118, 174, 218, 0.16)', marginRight: 6, borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.22)' },
+  miniRoleChipActive: { backgroundColor: 'rgba(31, 139, 202, 0.55)', borderColor: '#7DD3FC' },
+  miniRoleChipText: { color: '#E2E8F0', fontSize: 11, fontWeight: '700' },
+  inlineSubmitButton: { alignItems: 'center', justifyContent: 'center', paddingVertical: 9, borderRadius: 10, backgroundColor: 'rgba(20, 145, 145, 0.48)', borderWidth: 1, borderColor: 'rgba(94, 234, 212, 0.48)' },
+  inlineSubmitText: { color: '#DFF5FF', fontSize: 12, fontWeight: '800' },
+  profileRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 9, borderTopWidth: 1, borderTopColor: 'rgba(190, 225, 255, 0.15)', gap: 8 },
+  profileName: { color: '#E3EEF6', fontSize: 12.5, fontWeight: '700' },
+  profileMeta: { color: '#9CCCE7', fontSize: 11, marginTop: 2 },
+  profileStatusBadge: { paddingHorizontal: 9, paddingVertical: 4, borderRadius: 9, backgroundColor: 'rgba(16, 185, 129, 0.24)', borderWidth: 1, borderColor: 'rgba(52, 211, 153, 0.45)' },
+  profileStatusBadgeInactive: { backgroundColor: 'rgba(251, 113, 133, 0.20)', borderColor: 'rgba(251, 113, 133, 0.45)' },
+  profileStatusText: { color: '#E2E8F0', fontSize: 10, fontWeight: '800' },
+  sessionsToolbar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 14 },
+  newSessionButton: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 11, paddingVertical: 7, borderRadius: 12, backgroundColor: 'rgba(31, 139, 202, 0.45)', borderWidth: 1, borderColor: 'rgba(125, 211, 252, 0.55)' },
+  newSessionButtonText: { color: '#DFF5FF', fontSize: 11.5, fontWeight: '800' },
+  auditorBadge: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 10, backgroundColor: 'rgba(20, 184, 166, 0.18)', borderWidth: 1, borderColor: 'rgba(94, 234, 212, 0.4)' },
+  auditorBadgeText: { color: '#5EEAD4', fontSize: 10.5, fontWeight: '800' },
+  sessionSynthesisCard: { backgroundColor: 'rgba(14, 116, 144, 0.34)', padding: 12, borderRadius: 13, marginBottom: 10, borderWidth: 1, borderColor: 'rgba(94, 234, 212, 0.42)' },
+  sessionSynthesisTitle: { color: '#5EEAD4', fontSize: 11.5, fontWeight: '900', marginBottom: 5 },
+  sessionSynthesisText: { color: '#F1F5F9', fontSize: 12.5, lineHeight: 18 },
 });

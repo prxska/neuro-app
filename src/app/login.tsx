@@ -42,20 +42,6 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 // ==========================================
 
-// CONFIGURACIÓN AWS COGNITO
-
-// ==========================================
-
-
-
-const COGNITO_REGION = 'us-east-1';
-
-const COGNITO_CLIENT_ID = '1uggjog2ckan0n7pkmiomj40f6';
-
-
-
-// ==========================================
-
 // FONDO AURORA - OPTIMIZADO PARA ANDROID
 
 // ==========================================
@@ -320,21 +306,11 @@ style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}
 
 export default function LoginScreen() {
 
-  // 🔥 AQUI ESTAN LAS CREDENCIALES POR DEFECTO CAMBIADAS
+  const [email, setEmail] = useState('demo@neuroflex.test');
 
-  const [email, setEmail] = useState('equipo.unity@neuroflex.test');
-
-  const [password, setPassword] = useState('Neuroflex2024!');
+  const [password, setPassword] = useState('');
 
   const [loading, setLoading] = useState(false);
-
-
-
-  // ========================================
-
-  // AUTENTICACIÓN AWS COGNITO
-
-  // ========================================
 
 
 
@@ -364,184 +340,28 @@ export default function LoginScreen() {
 
 
 
-    console.log('1. Iniciando login para:', email);
-
-
-
     try {
-
-      const response = await fetch(
-
-        `https://cognito-idp.${COGNITO_REGION}.amazonaws.com/`,
-
-        {
-
-          method: 'POST',
-
-
-
-          headers: {
-
-            'X-Amz-Target':
-
-              'AWSCognitoIdentityProviderService.InitiateAuth',
-
-
-
-            'Content-Type':
-
-              'application/x-amz-json-1.1',
-
-          },
-
-
-
-          body: JSON.stringify({
-
-            AuthFlow: 'USER_PASSWORD_AUTH',
-
-
-
-            ClientId: COGNITO_CLIENT_ID,
-
-
-
-            AuthParameters: {
-
-              USERNAME: email.trim(),
-
-              PASSWORD: password,
-
-            },
-
-          }),
-
-        }
-
-      );
-
-
-
-      const data = await response.json();
-
-      console.log("RESPUESTA EXACTA DE COGNITO:", JSON.stringify(data));
-
-
-
-      if (!response.ok) {
-
-        console.error('Error Cognito:', data);
-
-
-
-        Alert.alert(
-
-          'Error de autenticación',
-
-          data.message ||
-
-          data.Message ||
-
-          data.__type ||
-
-          'Credenciales incorrectas.'
-
-        );
-
-
-
-        return;
-
-      }
-
-
-
-
-
-      const accessToken =
-
-        data.AuthenticationResult?.AccessToken;
-
-
-
-      if (!accessToken) {
-
-        Alert.alert(
-
-          'Error de sesión',
-
-          'No se obtuvo un Access Token válido de Cognito.'
-
-        );
-
-
-
-        return;
-
-      }
-
-
-
-      // GUARDAR SESIÓN
-
       const userSession = {
-
         email: email.trim(),
-
         role: 'Especialista',
-
-        token: accessToken,
-
         isLoggedIn: true,
-
       };
 
-
-
       await AsyncStorage.setItem(
-
         'user_session',
-
         JSON.stringify(userSession)
-
       );
-
-
-
-      console.log('2. Login exitoso');
-
-
-
-      // REDIRIGIR AL PANEL
 
       router.replace('/');
-
-
-
-    } catch (error: any) {
-
-      console.error('ERROR CRÍTICO:', error);
-
-
-
+    } catch (error) {
+      console.error('No se pudo guardar la sesión de demostración:', error);
       Alert.alert(
-
-        'Error de conexión',
-
-        error?.message ||
-
-        'No fue posible conectar con el servidor.'
-
+        'Error de sesión',
+        error instanceof Error ? error.message : 'No se pudo iniciar la demostración.',
       );
-
-
-
     } finally {
-
       setLoading(false);
-
     }
-
   };
 
 
@@ -616,7 +436,7 @@ export default function LoginScreen() {
 
             <Text style={styles.subtitle}>
 
-              Acceso al Panel SaaS Institucional
+              Demo local · sin validar credenciales
 
             </Text>
 
@@ -646,7 +466,7 @@ export default function LoginScreen() {
 
               // 🔥 PLACEHOLDER ACTUALIZADO
 
-              placeholder="equipo.unity@neuroflex.test"
+              placeholder="demo@neuroflex.test"
 
               placeholderTextColor="#64748B"
 
