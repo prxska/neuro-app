@@ -17,8 +17,21 @@ export interface GeneratedRoundSummary {
   source: 'model_verified_template' | 'deterministic_fallback';
 }
 
+export interface ComparisonSnapshot {
+  score: number | null;
+  durationSeconds: number | null;
+  completedRounds: number;
+  sceneScores: Array<{ name: string; score: number }>;
+}
+
+export interface SessionComparison {
+  current: ComparisonSnapshot;
+  previous: ComparisonSnapshot;
+}
+
 export interface GeneratedSessionSummaries {
   sessionSummary?: string;
+  comparisonSummary?: string;
   summaries: GeneratedRoundSummary[];
   skippedRounds: number;
 }
@@ -57,6 +70,85 @@ function timestampMillis(value: unknown): number | null {
     }
   }
   return null;
+}
+
+function finiteNumber(value: unknown): number | null {
+  if (typeof value === 'boolean' || value === null || value === undefined) {
+    return null;
+  }
+  const parsed = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function sessionTimestamp(session: SessionData): number | null {
+  if (!session.timestamp) return null;
+  const parsed = Date.parse(session.timestamp);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function findPreviousSession(
+  current: SessionData,
+  sessions: SessionData[],
+): SessionData | null {
+  const currentTimestamp = sessionTimestamp(current);
+  const participant = current.participante_id?.trim();
+  if (currentTimestamp === null || !participant) return null;
+
+  let previous: { session: SessionData; timestamp: number } | null = null;
+  for (const candidate of sessions) {
+    if (candidate.session_id === current.session_id) continue;
+    if (candidate.participante_id !== participant) continue;
+    const candidateTimestamp = sessionTimestamp(candidate);
+    if (candidateTimestamp === null || candidateTimestamp >= currentTimestamp) {
+      continue;
+    }
+    if (!previous || candidateTimestamp > previous.timestamp) {
+      previous = { session: candidate, timestamp: candidateTimestamp };
+    }
+  }
+  return previous?.session ?? null;
+}
+
+function buildComparisonSnapshot(session: SessionData): ComparisonSnapshot {
+  const metricScore = finiteNumber(session.metricas?.score);
+  const score = metricScore ?? finiteNumber(session.cognitiveScore?.estimatedScore0to100);
+
+  let completedRounds = 0;
+  const sceneScores: ComparisonSnapshot['sceneScores'] = [];
+  const scenes = Array.isArray(session.scenes) ? session.scenes : [];
+  for (const scene of scenes) {
+    const sceneScore = finiteNumber(scene.cognitiveScore?.estimatedScore0to100);
+    if (sceneScore !== null && sceneScores.length < 3) {
+      sceneScores.push({
+        name: (scene.name || scene.scenario_id || scene.id).slice(0, 40),
+        score: Math.round(sceneScore * 100) / 100,
+      });
+    }
+    const difficulties = Array.isArray(scene.difficulties) ? scene.difficulties : [];
+    for (const difficulty of difficulties) {
+      const rounds = Array.isArray(difficulty.rounds) ? difficulty.rounds : [];
+      completedRounds += rounds.filter((round) => round.status === 'completed').length;
+    }
+  }
+
+  const duration = finiteNumber(session.duracion_seg);
+  return {
+    score: score === null ? null : Math.round(score * 100) / 100,
+    durationSeconds: duration === null ? null : Math.round(duration * 10) / 10,
+    completedRounds,
+    sceneScores,
+  };
+}
+
+export function buildSessionComparison(
+  current: SessionData,
+  previous: SessionData | null,
+): SessionComparison | null {
+  if (!previous) return null;
+  return {
+    current: buildComparisonSnapshot(current),
+    previous: buildComparisonSnapshot(previous),
+  };
 }
 
 function roundStatus(round: SessionRound): SummaryRequestItem['status'] | null {
@@ -194,6 +286,7 @@ function responseErrorMessage(status: number, body: unknown): string {
 
 export async function generateSessionSummaries(
   session: SessionData,
+  previousSession: SessionData | null = null,
 ): Promise<GeneratedSessionSummaries> {
   const endpoint = process.env.EXPO_PUBLIC_AI_API_URL;
   if (!endpoint) {
@@ -250,12 +343,14 @@ export async function generateSessionSummaries(
       }
     : null;
 
+  const comparison = buildSessionComparison(session, previousSession);
+
   let response: Response;
   try {
     response = await fetch(`${url.origin}/api/summaries`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: inputs, mlPrediction }),
+      body: JSON.stringify({ items: inputs, mlPrediction, comparison }),
     });
   } catch (error) {
     const detail = error instanceof Error ? ` (${error.message})` : '';
@@ -281,9 +376,14 @@ export async function generateSessionSummaries(
     typeof asRecord(payload).sessionSummary === 'string'
       ? (asRecord(payload).sessionSummary as string)
       : undefined;
+  const comparisonSummary =
+    typeof asRecord(payload).comparisonSummary === 'string'
+      ? (asRecord(payload).comparisonSummary as string)
+      : undefined;
 
   return {
     sessionSummary,
+    comparisonSummary,
     skippedRounds,
     summaries: summaries.map((value, index) => {
       const result = asRecord(value);

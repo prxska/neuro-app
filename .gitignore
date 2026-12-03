@@ -38,6 +38,11 @@ yarn-error.*
 __pycache__/
 *.pyc
 
+# Local ONNX exports and inference environment
+/modelo_qwen_onnx/
+/modelo_qwen_onnx_int8/
+/neuroflex-onnx-artifacts/
+
 # typescript
 *.tsbuildinfo
 

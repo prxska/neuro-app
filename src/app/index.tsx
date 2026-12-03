@@ -49,6 +49,7 @@ import {
   predictCognitivePerformance,
 } from '../services/cognitiveModel';
 import {
+  findPreviousSession,
   generateSessionSummaries,
   type GeneratedSessionSummaries,
 } from '../services/remoteAi';
@@ -490,7 +491,8 @@ const allSessions = [...demoSessions, ...sessions];
     setAiGenerationSessionId(session.session_id);
     setAiGenerationError(null);
     try {
-      const result = await generateSessionSummaries(session);
+      const previousSession = findPreviousSession(session, allSessions);
+      const result = await generateSessionSummaries(session, previousSession);
       setGeneratedAiSummaries((current) => ({
         ...current,
         [session.session_id]: result,
@@ -1547,6 +1549,16 @@ const allSessions = [...demoSessions, ...sessions];
                                     </Text>
                                   </View>
                                 ) : null}
+                                {generatedSummaries.comparisonSummary ? (
+                                  <View style={styles.comparisonCard}>
+                                    <Text style={styles.comparisonTitle}>
+                                      Comparativa con la sesión anterior
+                                    </Text>
+                                    <Text style={styles.comparisonText}>
+                                      {generatedSummaries.comparisonSummary}
+                                    </Text>
+                                  </View>
+                                ) : null}
                                 {generatedSummaries.summaries.map((summary, summaryIndex) => (
                                   <View
                                     key={`${item.session_id}-remote-summary-${summaryIndex}`}
@@ -1914,4 +1926,7 @@ const styles = StyleSheet.create({
   sessionSynthesisCard: { backgroundColor: 'rgba(14, 116, 144, 0.34)', padding: 12, borderRadius: 13, marginBottom: 10, borderWidth: 1, borderColor: 'rgba(94, 234, 212, 0.42)' },
   sessionSynthesisTitle: { color: '#5EEAD4', fontSize: 11.5, fontWeight: '900', marginBottom: 5 },
   sessionSynthesisText: { color: '#F1F5F9', fontSize: 12.5, lineHeight: 18 },
+  comparisonCard: { backgroundColor: 'rgba(56, 189, 248, 0.14)', padding: 12, borderRadius: 13, marginBottom: 10, borderWidth: 1, borderColor: 'rgba(56, 189, 248, 0.38)' },
+  comparisonTitle: { color: '#7DD3FC', fontSize: 11.5, fontWeight: '900', marginBottom: 5 },
+  comparisonText: { color: '#E0F2FE', fontSize: 12.5, lineHeight: 18 },
 });

@@ -50,6 +50,8 @@ El modelo se entrenó con datos simulados. Sus categorías positivo, neutro y ne
 
 ## Modelo de lenguaje local por Tailscale
 
+Para ejecutar el modelo fusionado en CPU o probar su despliegue en Lambda, consulta [Inferencia ONNX (INT8)](docs/onnx-cpu.md).
+
 El botón **Generar con el modelo de tu PC** envía sólo las métricas de las rondas al adaptador QLoRA Qwen3-4B de `/data/Projects/NewroFlex/Pesos_IA`. No envía IDs de sesión, IDs de ronda ni participante. El servidor valida y limita los campos; las respuestas que no coinciden con la plantilla de referencia se sustituyen por un resumen determinista y se etiquetan.
 
 ### Preparar y arrancar en Arch Linux

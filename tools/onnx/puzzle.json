@@ -1,0 +1,12 @@
+{
+  "scenarioId": "puzzle",
+  "status": "completed",
+  "metrics": {
+    "resolutionTimeSeconds": 60.494,
+    "activeTimeSeconds": 60.494,
+    "incorrectMoves": 0,
+    "completedPieces": 18,
+    "totalPieces": 18,
+    "aidsUsed": 2
+  }
+}

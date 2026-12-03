@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,7 +26,12 @@ SESSION_SYNTHESIS_PROMPT = (
 )
 
 
-def generate_session_synthesis(generator: object, summaries: list[dict], ml_prediction: object) -> str:
+def generate_session_synthesis(
+    generator: object,
+    summaries: list[dict],
+    ml_prediction: object,
+    comparison_text: str | None = None,
+) -> str:
     """Generates a concise Spanish session synthesis combining ML output and round summaries."""
     round_lines = "\n".join(f"- {entry['summary']}" for entry in summaries)
     ml_line = (
@@ -33,7 +39,15 @@ def generate_session_synthesis(generator: object, summaries: list[dict], ml_pred
         if isinstance(ml_prediction, dict)
         else "Sin predicción ML disponible."
     )
-    user_content = f"Predicción del modelo ML:\n{ml_line}\n\nRondas de la sesión:\n{round_lines}"
+    comparison_line = (
+        f"\n\nComparación con la sesión anterior:\n{comparison_text}"
+        if comparison_text
+        else ""
+    )
+    user_content = (
+        f"Predicción del modelo ML:\n{ml_line}\n\nRondas de la sesión:\n"
+        f"{round_lines}{comparison_line}"
+    )
 
     model = getattr(generator, "model", None)
     tokenizer = getattr(generator, "tokenizer", None)
@@ -114,7 +128,8 @@ def verify_manifest(model_dir: Path) -> None:
         file_path = (model_dir / relative_name).resolve()
         if not file_path.is_relative_to(model_dir):
             raise ValueError(f"Ruta fuera del paquete del modelo: {relative_name}")
-        digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        with file_path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if digest != expected_digest:
             raise ValueError(f"El archivo del paquete no coincide con manifest.json: {relative_name}")
 
@@ -188,6 +203,136 @@ def validate_item(item: object) -> dict:
     return item
 
 
+COMPARISON_KEYS = {"score", "durationSeconds", "completedRounds", "sceneScores"}
+MAX_COMPARISON_SCENES = 6
+
+
+def validate_comparison_snapshot(value: object, label: str) -> dict:
+    """Validates one aggregate block; it never contains identifiers or free text."""
+    if not isinstance(value, dict) or set(value) != COMPARISON_KEYS:
+        raise ValueError(f"El bloque {label} de la comparación no coincide con el contrato.")
+    score = value["score"]
+    if score is not None and not (is_number(score) and 0 <= score <= 100):
+        raise ValueError(f"El puntaje de {label} debe estar entre cero y cien.")
+    duration = value["durationSeconds"]
+    if duration is not None and not (is_number(duration) and 0 <= duration <= 86400):
+        raise ValueError(f"La duración de {label} debe estar entre cero y 86400 segundos.")
+    rounds = value["completedRounds"]
+    if not isinstance(rounds, int) or isinstance(rounds, bool) or not 0 <= rounds <= 100:
+        raise ValueError(f"Las rondas completadas de {label} deben ser un entero entre cero y cien.")
+    scenes = value["sceneScores"]
+    if not isinstance(scenes, list) or len(scenes) > MAX_COMPARISON_SCENES:
+        raise ValueError(f"La comparación admite hasta {MAX_COMPARISON_SCENES} escenas.")
+
+    normalized_scenes = []
+    seen = set()
+    for scene in scenes:
+        if not isinstance(scene, dict) or set(scene) != {"name", "score"}:
+            raise ValueError("Cada escena debe contener sólo name y score.")
+        name = scene["name"]
+        scene_score = scene["score"]
+        if not isinstance(name, str) or not re.fullmatch(r"[\wÁÉÍÓÚÜÑáéíóúüñ .-]{1,40}", name.strip()):
+            raise ValueError("El nombre de escena no es válido.")
+        if not is_number(scene_score) or not 0 <= scene_score <= 100:
+            raise ValueError("El puntaje de escena debe estar entre cero y cien.")
+        normalized_name = name.strip()
+        key = normalized_name.casefold()
+        if key in seen:
+            raise ValueError("La comparación repite una escena.")
+        seen.add(key)
+        normalized_scenes.append({"name": normalized_name, "score": float(scene_score)})
+
+    return {
+        "score": None if score is None else float(score),
+        "durationSeconds": None if duration is None else float(duration),
+        "completedRounds": rounds,
+        "sceneScores": normalized_scenes,
+    }
+
+
+def validate_comparison(value: object) -> dict:
+    if not isinstance(value, dict) or set(value) != {"current", "previous"}:
+        raise ValueError("La comparación debe contener current y previous.")
+    return {
+        "current": validate_comparison_snapshot(value["current"], "current"),
+        "previous": validate_comparison_snapshot(value["previous"], "previous"),
+    }
+
+
+def format_metric(value: float | int) -> str:
+    rounded = round(float(value), 1)
+    return str(int(rounded)) if rounded.is_integer() else f"{rounded:.1f}"
+
+
+def format_delta(value: float | int) -> str:
+    rounded = round(float(value), 1)
+    if rounded == 0:
+        return "0"
+    sign = "+" if rounded > 0 else "-"
+    return sign + format_metric(abs(rounded))
+
+
+def render_comparison(comparison: dict) -> str:
+    """Builds a factual description of deltas; the clinic meaning stays outside the model."""
+    current, previous = comparison["current"], comparison["previous"]
+    sentences = []
+
+    if current["score"] is not None and previous["score"] is not None:
+        delta = current["score"] - previous["score"]
+        if delta == 0:
+            sentences.append(f"El puntaje se mantuvo en {format_metric(current['score'])}/100.")
+        else:
+            sentences.append(
+                f"El puntaje pasó de {format_metric(previous['score'])} a "
+                f"{format_metric(current['score'])}/100 ({format_delta(delta)})."
+            )
+    elif current["score"] is not None:
+        sentences.append(
+            f"El puntaje actual es {format_metric(current['score'])}/100; "
+            "la sesión anterior no tiene puntaje registrado."
+        )
+
+    if current["durationSeconds"] is not None and previous["durationSeconds"] is not None:
+        delta = current["durationSeconds"] - previous["durationSeconds"]
+        sentences.append(
+            f"La duración cambió de {format_metric(previous['durationSeconds'])} s a "
+            f"{format_metric(current['durationSeconds'])} s ({format_delta(delta)} s)."
+        )
+
+    if current["completedRounds"] == previous["completedRounds"]:
+        sentences.append(
+            f"Se completaron {current['completedRounds']} ronda(s) en ambas sesiones."
+        )
+    else:
+        sentences.append(
+            f"Las rondas completadas pasaron de {previous['completedRounds']} a "
+            f"{current['completedRounds']} ({format_delta(current['completedRounds'] - previous['completedRounds'])})."
+        )
+
+    previous_scenes = {scene["name"].casefold(): scene for scene in previous["sceneScores"]}
+    for scene in current["sceneScores"][:3]:
+        prior = previous_scenes.get(scene["name"].casefold())
+        if prior is None:
+            sentences.append(
+                f"En {scene['name']}, el puntaje actual es {format_metric(scene['score'])}; "
+                "no hay registro previo comparable."
+            )
+        elif prior["score"] != scene["score"]:
+            sentences.append(
+                f"En {scene['name']}, el puntaje pasó de {format_metric(prior['score'])} a "
+                f"{format_metric(scene['score'])} ({format_delta(scene['score'] - prior['score'])})."
+            )
+        else:
+            sentences.append(
+                f"En {scene['name']}, el puntaje se mantuvo en {format_metric(scene['score'])}."
+            )
+
+    if not sentences:
+        return "No hay métricas agregadas suficientes para comparar con la sesión anterior."
+    sentences.append("Diferencia descriptiva, sin interpretación clínica.")
+    return " ".join(sentences)
+
+
 class ApiHandler(BaseHTTPRequestHandler):
     server_version = "NeuroFlexDemo/1.0"
 
@@ -216,7 +361,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         if self.path != "/health":
             self.send_json(404, {"error": "Ruta no encontrada."})
             return
-        self.send_json(200, {"status": "ready", "model": "Qwen3-4B-QLoRA"})
+        self.send_json(200, {"status": "ready", "model": self.server.model_name})
 
     def do_POST(self) -> None:
         if self.path != "/api/summaries":
@@ -231,11 +376,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             if content_length < 1 or content_length > MAX_BODY_BYTES:
                 raise ValueError("El cuerpo de la solicitud debe tener entre 1 byte y 64 KiB.")
             payload = json.loads(self.rfile.read(content_length))
-            if not isinstance(payload, dict) or "items" not in payload or not set(payload).issubset({"items", "mlPrediction"}):
-                raise ValueError("El cuerpo debe contener items y opcionalmente mlPrediction.")
+            if not isinstance(payload, dict) or "items" not in payload or not set(payload).issubset({"items", "mlPrediction", "comparison"}):
+                raise ValueError("El cuerpo debe contener items y opcionalmente mlPrediction y comparison.")
             ml_prediction = payload.get("mlPrediction")
             if ml_prediction is not None and not isinstance(ml_prediction, dict):
                 raise ValueError("mlPrediction debe ser un objeto JSON o null.")
+            comparison = payload.get("comparison")
+            if comparison is not None:
+                comparison = validate_comparison(comparison)
             items = payload["items"]
             if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
                 raise ValueError(f"Envía entre 1 y {MAX_ITEMS} rondas por solicitud.")
@@ -245,6 +393,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
 
         summaries = []
+        comparison_summary = render_comparison(comparison) if comparison else None
         try:
             from scenes.summaries import render_input
 
@@ -259,7 +408,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                         summaries.append({"summary": answer["resumen"], "source": "model_verified_template"})
                     else:
                         summaries.append({"summary": expected["resumen"], "source": "deterministic_fallback"})
-                session_summary = generate_session_synthesis(self.server.generator, summaries, ml_prediction)
+                session_summary = generate_session_synthesis(
+                    self.server.generator,
+                    summaries,
+                    ml_prediction,
+                    comparison_summary,
+                )
         except (RuntimeError, OSError) as error:
             LOGGER.exception("Fallo de inferencia del modelo")
             self.send_json(503, {"error": f"El modelo no pudo completar la inferencia: {error}"})
@@ -269,7 +423,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_json(503, {"error": f"No se pudo validar la salida del modelo: {error}"})
             return
 
-        self.send_json(200, {"summaries": summaries, "sessionSummary": session_summary})
+        response = {"summaries": summaries, "sessionSummary": session_summary}
+        if comparison_summary is not None:
+            response["comparisonSummary"] = comparison_summary
+        self.send_json(200, response)
 
     def log_message(self, format_string: str, *args: object) -> None:
         LOGGER.info("%s - %s", self.address_string(), format_string % args)
@@ -290,23 +447,30 @@ def main() -> None:
         default=Path(os.environ["HF_HOME"]) if os.environ.get("HF_HOME") else None,
     )
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--onnx-dir", type=Path, help="Usa el decoder ONNX en CPU en lugar de CUDA.")
     args = parser.parse_args()
-    if not args.model_dir or not args.cache_dir:
-        parser.error("Define NEUROFLEX_MODEL_DIR y HF_HOME antes de iniciar.")
+    if not args.model_dir or (not args.onnx_dir and not args.cache_dir):
+        parser.error("Indica --model-dir y, para CUDA, --cache-dir (o NEUROFLEX_MODEL_DIR y HF_HOME).")
     if not 1024 <= args.port <= 65535:
         parser.error("--port debe estar entre 1024 y 65535.")
 
     model_dir = args.model_dir.resolve()
-    cache_dir = args.cache_dir.resolve()
     verify_manifest(model_dir)
-    os.environ["HF_HOME"] = str(cache_dir)
     sys.path.insert(0, str(model_dir))
-    from scenes.runtime import Generator
-
-    generator = Generator(model_dir / "model")
+    if args.onnx_dir:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from tools.onnx.infer import Generator
+        generator = Generator(args.onnx_dir)
+        model_name = "Qwen3-4B-ONNX-CPU"
+    else:
+        os.environ["HF_HOME"] = str(args.cache_dir.resolve())
+        from scenes.runtime import Generator
+        generator = Generator(model_dir / "model")
+        model_name = "Qwen3-4B-QLoRA"
     server = ThreadingHTTPServer(("127.0.0.1", args.port), ApiHandler)
     server.daemon_threads = True
     server.generator = generator
+    server.model_name = model_name
     LOGGER.info("Modelo cargado. API local disponible en http://127.0.0.1:%s", args.port)
     try:
         server.serve_forever()

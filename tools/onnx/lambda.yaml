@@ -1,0 +1,48 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: NeuroFlex ONNX CPU - private invocation, model loaded from S3 on cold start.
+Parameters:
+  ArtifactBucket: {Type: String}
+  LambdaZipKey: {Type: String}
+  ModelPrefix: {Type: String, Description: 'S3 prefix without leading or trailing slash'}
+  ModelManifestSHA256: {Type: String, AllowedPattern: '[a-f0-9]{64}'}
+Resources:
+  InferenceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: ReadModel
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/${ModelPrefix}/*'
+  Inference:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Architectures: [x86_64]
+      Handler: tools.onnx.lambda_handler.handler
+      Role: !GetAtt InferenceRole.Arn
+      MemorySize: 10240
+      Timeout: 900
+      EphemeralStorage: {Size: 8192}
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref LambdaZipKey
+      Environment:
+        Variables:
+          MODEL_BUCKET: !Ref ArtifactBucket
+          MODEL_PREFIX: !Ref ModelPrefix
+          MODEL_MANIFEST_SHA256: !Ref ModelManifestSHA256
+          TOKENIZERS_PARALLELISM: 'false'
+Outputs:
+  FunctionName: {Value: !Ref Inference}
