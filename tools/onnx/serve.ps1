@@ -14,7 +14,7 @@ $model = Join-Path $Artifacts 'modelo_qwen_onnx_int8'
 $python = Join-Path $Artifacts 'venv\Scripts\python.exe'
 $log = Join-Path $Artifacts 'ai-api.log'
 $errorLog = Join-Path $Artifacts 'ai-api-error.log'
-$api = Join-Path $PSScriptRoot '..\..\scripts\ai_api.py'
+$api = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\scripts\ai_api.py')).Path
 
 foreach ($required in @($source, $model, $python, $api)) {
     if (-not (Test-Path -LiteralPath $required)) {
@@ -49,8 +49,9 @@ for ($attempt = 1; $attempt -le 120; $attempt++) {
             break
         }
     } catch {
-        Start-Sleep -Seconds 2
+        # El modelo todavía está cargando.
     }
+    Start-Sleep -Seconds 2
 }
 if (-not $ready) {
     throw "La API no respondió en $health. Revisa $errorLog"
