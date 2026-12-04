@@ -6,7 +6,7 @@ Un `.rar` **no se carga con ONNX Runtime**. Es sólo un contenedor: primero se
 extrae el directorio que contiene `model.safetensors`, `config.json` y el
 tokenizador; después ese directorio se convierte a un bundle ONNX. El dashboard
 no habla con el RAR ni con `model.safetensors`: habla por HTTPS con
-`POST /api/summaries`, y la API mantiene el bundle ONNX cargado en memoria.
+`POST /api/summary-jobs`, y la API mantiene el bundle ONNX cargado en memoria.
 
 ### 1. Extraer y descargar el RAR desde Colab
 
@@ -60,13 +60,33 @@ siguientes). No mezcles pesos de un RAR con el tokenizador de otro paquete.
 
 ```powershell
 cd C:\Neuro\neuroflex-dashboard
-.\tools\onnx\serve.ps1
+.\tools\onnx\serve.ps1 -LocalOnly
 ```
 
 El script inicia `scripts\ai_api.py` con el bundle INT8, espera a que
-`/health` responda `ready` y publica el puerto local por Tailscale Serve. Deja
+`/health` responda `ready` y deja la API sólo en `127.0.0.1` para uso desde el
+navegador local. Para acceso remoto, omite `-LocalOnly` y usa Tailscale Serve. Deja
 esa ventana y el proceso vivos mientras uses el dashboard. Al cambiar el código
 de la API hay que detener el proceso y volver a ejecutar el script.
+
+Para esta modalidad local, `.env.development.local` debe tener
+`EXPO_PUBLIC_AI_API_URL=http://127.0.0.1:8000`. Arranca el dashboard web con:
+
+```powershell
+npx expo start --web --localhost --port 8082 --clear
+```
+
+Abre `http://localhost:8082` en el mismo PC. La opción `-LocalOnly` sólo
+autoriza solicitudes de loopback desde orígenes `localhost` conocidos y la API
+no se publica en la red Wi-Fi; por eso un teléfono no puede usar esta URL.
+Para otro equipo, usa HTTPS con Tailscale Serve. No configures una URL HTTP con
+la IP LAN del PC.
+
+No instales `transformers`, `optimum`, FastAPI ni Uvicorn para este camino:
+`scripts\ai_api.py` usa el servidor HTTP incluido en Python y el runner
+`tools\onnx\infer.py`. El entorno ya preparado está en
+`C:\Neuro\neuroflex-onnx-artifacts\venv`; incluye ONNX Runtime y sus
+dependencias.
 
 La API carga el modelo una sola vez. La primera petición puede tardar varios
 segundos más; las siguientes reutilizan la sesión ONNX. En esta máquina, una
@@ -151,7 +171,182 @@ Para arrancar la API existente con el nuevo motor:
 Invoke-RestMethod http://127.0.0.1:8000/health
 ```
 
-`--model-dir` proporciona el contrato de escenas y su manifiesto. `--onnx-dir` proporciona los pesos de inferencia. En este modo no se necesita CUDA, `HF_HOME`, PyTorch ni Colab. La síntesis global usa el texto determinista del servicio: el modelo fusionado no puede desactivar el adaptador. El botón del dashboard sigue usando HTTPS/Tailscale y `POST /api/summaries` como antes.
+`--model-dir` proporciona el contrato de escenas y su manifiesto. `--onnx-dir` proporciona los pesos de inferencia. En este modo no se necesita CUDA, `HF_HOME`, PyTorch ni Colab. La síntesis global usa el texto determinista del servicio: el modelo fusionado no puede desactivar el adaptador. El botón usa los trabajos asíncronos descritos abajo; `POST /api/summaries` sigue disponible para clientes síncronos anteriores.
+
+## Trabajos asíncronos y progreso en el móvil
+
+1. `POST /api/summary-jobs` recibe `{items, mlPrediction, comparison}`, lo valida
+   y responde `202` con `jobId`, `status`, `completedRounds`, `totalRounds` y
+   `summaries`. No espera a que ONNX termine.
+2. `GET /api/summary-jobs/{jobId}` devuelve el estado: `queued`, `running`,
+   `completed` o `failed`. Las rondas parciales se publican únicamente después de
+   verificar su texto. Al terminar incluye `result`, con síntesis y comparativa.
+3. El cliente `src/services/aiJobs.ts` consulta cada 5 segundos, con 15 segundos
+   de límite por petición y hasta tres intentos ante errores transitorios.
+   El botón muestra cola/progreso y las rondas listas aparecen durante la espera.
+4. Al desmontar la pantalla se detienen sus consultas; el trabajo continúa en
+   el servidor. Volver a pedir las mismas métricas recupera el mismo trabajo
+   del usuario, sin duplicar inferencia. Un trabajo ya terminado responde `200`
+   en el POST sin esperar al siguiente intervalo.
+
+El trabajador es único para no cargar varias inferencias en paralelo en esta
+CPU. Admite hasta 8 trabajos pendientes y 64 registros; los terminados se
+retienen hasta una hora o hasta ser desplazados por el límite de registros.
+Una cola llena devuelve `429`. Los GET exigen la misma identidad Tailscale que
+creó el trabajo; en desarrollo local se usa el contexto de loopback.
+Un trabajo desconocido, de otro usuario o expirado devuelve `404`.
+
+Los trabajos y la caché en memoria no sobreviven al reinicio de Python; el
+precálculo descrito abajo sí se guarda en Firestore. El flujo asíncrono reduce
+la duración de cada conexión, no el cómputo de una ronda nueva. El límite total
+de consulta del cliente es de una hora.
+
+### Precálculo con Firestore
+
+`scripts/precompute-firestore.ts` es un trabajador Node separado de Expo. Usa
+Firebase Admin con credenciales de servidor y la API ONNX ya cargada; no abre otra
+copia del modelo. La API debe haberse iniciado con `serve.ps1 -LocalOnly` o con
+`--allow-loopback-dev`, porque el trabajador se autentica como loopback local.
+Escucha las últimas 50 sesiones por `updated_at` y procesa rondas terminales
+(`completed`, `abandoned`, `interrupted`) en ambas jerarquías:
+
+- `sessions/{id}/scenes/{scene}/difficulties/{level}/rounds/{round}`
+- `sessions/{id}/rounds/{round}` (legacy)
+
+El listener del documento de sesión detecta altas y cambios de la ventana.
+Como modificar una subcolección no actualiza el padre, cada 60 segundos se
+reintentan sólo las sesiones que dejaron rondas en curso o cambiadas durante la
+inferencia. Las rondas terminales con métricas incompletas se omiten; si se
+corrigen sin tocar el documento padre, usa `--once`/`--backfill` o actualiza la
+sesión para disparar el listener. `--limit` ajusta la ventana (máximo 100) y
+`--interval` el intervalo (mínimo 30 s). Las lecturas de reconciliación están
+acotadas a esas sesiones; no recorren toda la base. No requiere esperar al
+cierre de toda la sesión si una ronda ya finalizó.
+
+Guarda **`ai_precomputed` en cada documento de ronda** con texto, fuente,
+entrada normalizada, hash de entrada, versión de contrato y hash del manifiesto
+del modelo. La escritura es transaccional: si las métricas cambiaron durante la
+inferencia, descarta ese resultado. No sobrescribe telemetría ni crea rondas
+que fueron eliminadas.
+
+El dashboard valida versión y métricas al leer ese campo. Si todas las rondas
+ya están preparadas, el botón devuelve el desglose y calcula la comparativa
+localmente, sin llamar a ONNX. Si faltan rondas, usa los trabajos asíncronos.
+`useSessions` carga Firestore al abrir o actualizar la pantalla, no mantiene un
+listener en el móvil; si el trabajador escribió mientras la tarjeta ya estaba
+abierta, actualiza la lista para leer los campos nuevos.
+Al cambiar el prompt/contrato de resúmenes se debe incrementar
+`SUMMARY_CONTRACT` en `src/services/precomputedAi.ts`.
+
+Configuración de servidor, fuera del repositorio:
+
+```powershell
+# Cuenta con lectura de sesiones/subcolecciones y actualización de rondas.
+# La ruta queda fuera del repositorio; no copies el JSON dentro del proyecto.
+cd C:\Neuro\neuroflex-dashboard
+npm run ai:precompute -- --project newroflex --credentials 'C:\ruta-privada\firebase-worker.json' --once --dry-run
+npm run ai:precompute -- --project newroflex --credentials 'C:\ruta-privada\firebase-worker.json'
+
+# Alternativa: define GOOGLE_APPLICATION_CREDENTIALS o usa ADC con gcloud.
+$env:GOOGLE_APPLICATION_CREDENTIALS = 'C:\ruta-privada\firebase-worker.json'
+npm run ai:precompute -- --project newroflex
+```
+
+`--dry-run` lee y comprueba elegibilidad sin generar ni escribir. En modo
+continuo, el trabajador **no procesa retroactivamente las 50 sesiones iniciales**
+por defecto: procesa las nuevas/cambiadas y conserva pendientes sólo mientras
+sus rondas sigan incompletas. Para backfill explícito de esa ventana añade
+`--backfill`; estima antes el tiempo y las lecturas. `--once` también recorre esa
+ventana una sola vez. El modo continuo permanece escuchando hasta Ctrl+C.
+Firebase Admin y `tsx` son dependencias de
+desarrollo usadas exclusivamente por este proceso, no por el bundle móvil.
+El acceso de escritura a `ai_precomputed` debe pertenecer al trabajador de
+confianza en las reglas/IAM de tu proyecto. El campo público de configuración
+Firebase del navegador no sustituye las credenciales de servidor.
+
+Configura en el build del dashboard la revisión informada por
+`GET /health → runtime.modelRevision`:
+
+```text
+EXPO_PUBLIC_AI_MODEL_REVISION=a071f49c84b68bd58183151acb8465be7209eeff1b43a87a226f875e1883f7d5
+```
+
+Ese valor corresponde al bundle local actual; actualízalo al cambiar de modelo
+y reinicia Expo. Si falta o no coincide, el cliente no usa el precálculo.
+El trabajador se detiene para esa sesión si recibe una revisión distinta de la
+esperada. Para recoger cambios de modelo, reinícialo.
+
+En este equipo falta configurar ADC o `GOOGLE_APPLICATION_CREDENTIALS`, por lo
+que el trabajador no se ha activado sobre el proyecto real. El flujo de lectura,
+normalización y escritura condicional está implementado; las pruebas usan dobles
+de Firestore y no modifican datos reales.
+
+## Rendimiento y caché
+
+La API mantiene dos cachés LRU en memoria, ligadas a la instancia del modelo:
+hasta 256 rondas y 64 respuestas completas. La clave es el SHA-256 del JSON
+canónico de las métricas, no el ID de sesión. Cambiar métricas provoca una nueva
+inferencia; cambiar sólo la predicción ML o la comparación recalcula la síntesis
+y los deltas reutilizando las rondas. Las solicitudes simultáneas iguales
+comparten el resultado. Los errores de ejecución no se guardan; los respaldos
+deterministas conservan su etiqueta. Reiniciar la API vacía ambas cachés.
+
+La respuesta incluye `performance`: `elapsedMs` (incluida la espera por el motor),
+`cachedRounds`, `totalRounds` y `responseCacheHit`. También se registra este bloque
+en el log, sin métricas ni texto de participantes. `/health` muestra proveedor
+efectivo, versión de ONNX Runtime e hilos. La primera consulta de métricas nuevas
+sigue necesitando inferencia; la caché acelera las repeticiones.
+
+Prueba HTTP real con Puzzle sintético en este equipo: primera consulta **83,71 s**,
+repetición **0,025 s**, conservando el resumen `model_verified_template`.
+Registro: `neuroflex-onnx-artifacts\benchmark-api-cache.json`. Es una medición
+local de una ronda, no una garantía para redes móviles ni para otras métricas.
+
+La misma prueba a través del cliente asíncrono midió **42 ms** hasta recibir
+`202`, **75,24 s** hasta completar el trabajo y **2,29 ms** en la repetición.
+Registro: `neuroflex-onnx-artifacts\benchmark-async-client.json`. El POST ya no
+bloquea al móvil durante la inferencia.
+
+Los hilos se pueden ajustar, pero más hilos no garantizan más velocidad:
+
+```powershell
+.\tools\onnx\serve.ps1 -LocalOnly -Threads 4
+# Equivalente directo:
+& $py scripts\ai_api.py --model-dir "$src" --onnx-dir "$a\modelo_qwen_onnx_int8" --threads 4 --allow-loopback-dev
+```
+
+Medición local del 4 de diciembre de 2026: i7-11800H, 8 núcleos/16 hilos,
+ONNX Runtime 1.22.1, Puzzle sintético con 168 tokens de entrada y 24 de salida,
+dos repeticiones tras calentamiento:
+
+| Hilos | Mediana de generación | Prefill observado | Decodificación observada |
+| --- | --- | --- | --- |
+| 4 | 23,17 s | 4,99–5,11 s | 1,17–1,38 tokens/s |
+| 8 | 25,77 s | 4,64–5,11 s | 0,99–1,25 tokens/s |
+
+El fragmento generado fue idéntico en ambas configuraciones. Se conservan 4
+hilos. Es un microbenchmark, no una estimación garantizada para sesiones completas;
+la carga del equipo y la temperatura pueden influir. Los datos están fuera del
+repositorio en `neuroflex-onnx-artifacts\benchmark-threads.json`.
+Para medir en otro equipo, detén la API primero para no cargar dos modelos:
+
+```powershell
+& $py -m tools.onnx.benchmark "$a\modelo_qwen_onnx_int8" --threads 4 8 --tokens 24 --repeats 2 --output "$a\benchmark-threads.json"
+```
+
+La RTX 3060 Laptop detectada tiene 6 GB de VRAM; el entorno instalado sólo
+ofrece CPU y AzureExecutionProvider. Agregar el nombre `CUDAExecutionProvider`
+no instala CUDA ni garantiza que las operaciones `MatMulInteger` y
+`DynamicQuantizeLinear` de este exportador se ejecuten en GPU. Una migración
+necesita comprobar kernels, memoria, copias de caché KV y tiempos reales en un
+entorno GPU separado. INT4 también requiere una nueva exportación y evaluación.
+
+El prompt actual ya incluye sólo una ronda normalizada, sin IDs de participantes.
+El perfil muestra que la decodificación domina esta prueba. Transmitir tokens
+crudos antes de validar su contenido expondría texto que después podría ser
+sustituido por el respaldo: la entrega progresiva de los trabajos publica
+rondas ya verificadas, no tokens sin validar. El servidor actual usa
+`ThreadingHTTPServer`, no FastAPI.
 
 ## Artefactos y reproducción
 

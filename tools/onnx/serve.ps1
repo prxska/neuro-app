@@ -2,7 +2,10 @@
 param(
     [string]$Artifacts = 'C:\Neuro\neuroflex-onnx-artifacts',
     [int]$Port = 8000,
-    [switch]$NoTailscale
+    [ValidateRange(1, 256)]
+    [int]$Threads = 4,
+    [switch]$NoTailscale,
+    [switch]$LocalOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,13 +27,20 @@ foreach ($required in @($source, $model, $python, $api)) {
 if ($Port -lt 1024 -or $Port -gt 65535) {
     throw 'El puerto debe estar entre 1024 y 65535.'
 }
+if ($LocalOnly -and $NoTailscale) {
+    throw 'Usa -LocalOnly o -NoTailscale, no ambos.'
+}
 
 $arguments = @(
     $api,
     '--model-dir', $source,
     '--onnx-dir', $model,
-    '--port', $Port
+    '--port', $Port,
+    '--threads', $Threads
 )
+if ($LocalOnly) {
+    $arguments += '--allow-loopback-dev'
+}
 
 Write-Host "Iniciando la API ONNX en http://127.0.0.1:$Port ..."
 $process = Start-Process -FilePath $python -ArgumentList $arguments -PassThru `
@@ -60,6 +70,11 @@ if (-not $ready) {
 Write-Host "Modelo cargado. PID: $($process.Id). Logs: $log"
 if ($NoTailscale) {
     Write-Host 'Tailscale Serve no se configuró (-NoTailscale).'
+    exit 0
+}
+if ($LocalOnly) {
+    Write-Host 'Modo sólo navegador local habilitado; la API permanece enlazada a 127.0.0.1.'
+    Write-Host "Configura EXPO_PUBLIC_AI_API_URL=http://127.0.0.1:$Port"
     exit 0
 }
 

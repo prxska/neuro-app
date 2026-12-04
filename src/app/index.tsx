@@ -333,6 +333,9 @@ const allSessions = [...demoSessions, ...sessions];
     message: string;
   } | null>(null);
   const [aiGenerationSessionId, setAiGenerationSessionId] = useState<string | null>(null);
+  const [aiProgressText, setAiProgressText] = useState('');
+  const aiRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => aiRequest.current?.abort(), []);
   const [aiGenerationError, setAiGenerationError] = useState<{
     sessionId: string;
     message: string;
@@ -488,16 +491,34 @@ const allSessions = [...demoSessions, ...sessions];
   };
 
   const handleGenerateAiSummaries = async (session: SessionData) => {
+    if (aiRequest.current) return;
+    const controller = new AbortController();
+    aiRequest.current = controller;
     setAiGenerationSessionId(session.session_id);
+    setAiProgressText('Enviando métricas…');
     setAiGenerationError(null);
     try {
       const previousSession = findPreviousSession(session, allSessions);
-      const result = await generateSessionSummaries(session, previousSession);
+      const result = await generateSessionSummaries(session, previousSession, {
+        signal: controller.signal,
+        onProgress: (progress) => {
+          setAiProgressText(progress.status === 'queued'
+            ? 'En cola para analizar…'
+            : `Analizando: ${progress.completedRounds}/${progress.totalRounds} rondas listas`);
+          if (progress.partial.summaries.length > 0) {
+            setGeneratedAiSummaries((current) => ({
+              ...current,
+              [session.session_id]: progress.partial,
+            }));
+          }
+        },
+      });
       setGeneratedAiSummaries((current) => ({
         ...current,
         [session.session_id]: result,
       }));
     } catch (error) {
+      if (controller.signal.aborted) return;
       setAiGenerationError({
         sessionId: session.session_id,
         message:
@@ -506,7 +527,11 @@ const allSessions = [...demoSessions, ...sessions];
             : 'No se pudo generar el resumen con el modelo remoto.',
       });
     } finally {
-      setAiGenerationSessionId(null);
+      aiRequest.current = null;
+      if (!controller.signal.aborted) {
+        setAiGenerationSessionId(null);
+        setAiProgressText('');
+      }
     }
   };
 
@@ -1527,10 +1552,15 @@ const allSessions = [...demoSessions, ...sessions];
                               )}
                               <Text style={styles.remoteAiButtonText}>
                                 {aiGenerationSessionId === item.session_id
-                                  ? 'Generando resumen…'
+                                  ? aiProgressText || 'Analizando métricas con IA…'
                                   : 'Generar resumen'}
                               </Text>
                             </TouchableOpacity>
+                            {aiGenerationSessionId === item.session_id ? (
+                              <Text style={styles.bubbleSourceNote}>
+                                La IA trabaja en segundo plano. Las rondas aparecerán al validarse.
+                              </Text>
+                            ) : null}
                             {aiGenerationError?.sessionId === item.session_id ? (
                               <Text style={styles.reportErrorText}>
                                 {aiGenerationError.message}
@@ -1607,6 +1637,11 @@ const allSessions = [...demoSessions, ...sessions];
                                     >
                                       {getSummaryDisplayText(summary)}
                                     </Text>
+                                    {sceneSummary.summarySource === 'deterministic_fallback' ? (
+                                      <Text style={styles.bubbleSourceNote}>
+                                        Resumen precalculado con la plantilla de respaldo.
+                                      </Text>
+                                    ) : null}
                                   </View>
                                 );
                               })

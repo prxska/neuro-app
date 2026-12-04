@@ -3,20 +3,25 @@
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import logging
 import math
 import os
+import queue
 import re
 import sys
 import threading
+import time
+import uuid
+from collections import OrderedDict
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 LOGGER = logging.getLogger("neuroflex.ai")
 MAX_BODY_BYTES = 64 * 1024
 MAX_ITEMS = 24
-GENERATION_LOCK = threading.Lock()
 SESSION_SYNTHESIS_PROMPT = (
     "Eres un asistente de apoyo para rehabilitación cognitiva en realidad virtual (NeuroFlex). "
     "Redacta un resumen breve y claro en español (máximo 3 oraciones) integrando las métricas de las rondas "
@@ -333,11 +338,254 @@ def render_comparison(comparison: dict) -> str:
     return " ".join(sentences)
 
 
+class SummaryEngine:
+    """Caches validated results for this loaded model only, with bounded memory.
+
+    Keys include all input values, not session IDs. Replacing/restarting the
+    engine invalidates caches together with the model, prompt and renderer.
+    """
+
+    def __init__(self, generator, renderer, round_capacity=256, response_capacity=64):
+        self.generator = generator
+        self.renderer = renderer
+        runtime = getattr(generator, "runtime_info", {})
+        self.model_revision = runtime.get("modelRevision") if isinstance(runtime, dict) else None
+        self.round_capacity = round_capacity
+        self.response_capacity = response_capacity
+        self.rounds = OrderedDict()
+        self.responses = OrderedDict()
+        self.inference_lock = threading.Lock()
+        self.cache_lock = threading.Lock()
+
+    @staticmethod
+    def key(value):
+        raw = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                         separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def get(self, cache, key):
+        with self.cache_lock:
+            if key not in cache:
+                return None
+            cache.move_to_end(key)
+            return deepcopy(cache[key])
+
+    def put(self, cache, key, value, capacity):
+        with self.cache_lock:
+            cache[key] = deepcopy(value)
+            cache.move_to_end(key)
+            while len(cache) > capacity:
+                cache.popitem(last=False)
+
+    def summarize(self, items, ml_prediction=None, comparison=None, on_progress=None):
+        started = time.perf_counter()
+        request_key = self.key({
+            "items": items, "mlPrediction": ml_prediction, "comparison": comparison,
+        })
+
+        def result(response, cached_rounds, hit):
+            if on_progress:
+                on_progress(deepcopy(response["summaries"]))
+            response["performance"] = {
+                "elapsedMs": round((time.perf_counter() - started) * 1000, 1),
+                "cachedRounds": cached_rounds,
+                "totalRounds": len(items),
+                "responseCacheHit": hit,
+            }
+            return response
+
+        cached = self.get(self.responses, request_key)
+        if cached is not None:
+            return result(cached, len(items), True)
+
+        # Serialize inference and recheck after waiting: simultaneous clicks
+        # for the same metrics must not run the model twice.
+        with self.inference_lock:
+            cached = self.get(self.responses, request_key)
+            if cached is not None:
+                return result(cached, len(items), True)
+            summaries = []
+            hits = 0
+            for item in items:
+                key = self.key(item)
+                summary = self.get(self.rounds, key)
+                if summary is not None:
+                    hits += 1
+                else:
+                    expected = self.renderer(item)
+                    try:
+                        answer = self.generator(item)
+                    except json.JSONDecodeError:
+                        answer = None
+                    summary = {
+                        "summary": expected["resumen"],
+                        "source": (
+                            "model_verified_template"
+                            if type(answer) is dict and answer == expected
+                            else "deterministic_fallback"
+                        ),
+                    }
+                    self.put(self.rounds, key, summary, self.round_capacity)
+                summaries.append(summary)
+                if on_progress:
+                    on_progress(deepcopy(summaries))
+            comparison_summary = render_comparison(comparison) if comparison else None
+            response = {
+                "summaries": summaries,
+                "modelRevision": self.model_revision,
+                "sessionSummary": generate_session_synthesis(
+                    self.generator, summaries, ml_prediction, comparison_summary,
+                ),
+            }
+            if comparison_summary is not None:
+                response["comparisonSummary"] = comparison_summary
+            self.put(self.responses, request_key, response, self.response_capacity)
+            return result(response, hits, False)
+
+
+class JobQueueFull(Exception):
+    pass
+
+
+class SummaryJobs:
+    """Single-worker, bounded in-memory jobs; same process lifetime as the model."""
+
+    def __init__(self, engine, max_pending=8, capacity=64, ttl=3600, clock=time.monotonic):
+        self.engine = engine
+        self.max_pending = max_pending
+        self.capacity = capacity
+        self.ttl = ttl
+        self.clock = clock
+        self.jobs = OrderedDict()
+        self.index = {}
+        self.lock = threading.Lock()
+        self.queue = queue.Queue(maxsize=max_pending + 1)
+        self.closed = False
+        self.worker = threading.Thread(target=self._work, daemon=True, name="summary-worker")
+        self.worker.start()
+
+    def _remove(self, job_id):
+        job = self.jobs.pop(job_id)
+        self.index.pop(job["key"], None)
+
+    def _prune(self):
+        for job_id, job in list(self.jobs.items()):
+            if job["finished"] is not None and self.clock() - job["finished"] >= self.ttl:
+                self._remove(job_id)
+
+    @staticmethod
+    def _snapshot(job):
+        return deepcopy(job["public"])
+
+    def submit(self, owner, payload):
+        key = (owner, SummaryEngine.key(payload))
+        with self.lock:
+            self._prune()
+            if self.closed:
+                raise JobQueueFull("El servicio se está apagando.")
+            existing = self.index.get(key)
+            if existing:
+                if self.jobs[existing]["public"]["status"] != "failed":
+                    return self._snapshot(self.jobs[existing])
+                self._remove(existing)
+            pending = sum(j["finished"] is None for j in self.jobs.values())
+            if pending >= self.max_pending:
+                raise JobQueueFull("La cola de IA está llena. Intenta nuevamente en unos minutos.")
+            if len(self.jobs) >= self.capacity:
+                for old_id, old in self.jobs.items():
+                    if old["finished"] is not None:
+                        self._remove(old_id)
+                        break
+                else:
+                    raise JobQueueFull("La cola de IA está llena.")
+            job_id = uuid.uuid4().hex
+            job = {
+                "key": key, "owner": owner, "finished": None,
+                "public": {
+                    "jobId": job_id, "status": "queued",
+                    "completedRounds": 0, "totalRounds": len(payload["items"]),
+                    "summaries": [],
+                },
+            }
+            self.jobs[job_id] = job
+            self.index[key] = job_id
+            self.queue.put_nowait((job_id, deepcopy(payload)))
+            return self._snapshot(job)
+
+    def get(self, owner, job_id):
+        with self.lock:
+            self._prune()
+            job = self.jobs.get(job_id)
+            if job is None or job["owner"] != owner:
+                return None
+            return self._snapshot(job)
+
+    def _work(self):
+        while True:
+            task = self.queue.get()
+            try:
+                if task is None:
+                    return
+                job_id, payload = task
+                with self.lock:
+                    job = self.jobs[job_id]
+                    job["public"]["status"] = "running"
+
+                def progress(summaries):
+                    with self.lock:
+                        job["public"]["summaries"] = summaries
+                        job["public"]["completedRounds"] = len(summaries)
+
+                try:
+                    result = self.engine.summarize(
+                        payload["items"], payload.get("mlPrediction"),
+                        payload.get("comparison"), on_progress=progress,
+                    )
+                    with self.lock:
+                        job["public"].update(status="completed", result=result)
+                        job["finished"] = self.clock()
+                    LOGGER.info("Trabajo completado: %s", result["performance"])
+                except Exception:
+                    LOGGER.exception("Fallo en trabajo de resumen")
+                    with self.lock:
+                        job["public"].update(
+                            status="failed",
+                            error="No se pudo completar la inferencia. Puedes reintentar.",
+                        )
+                        job["finished"] = self.clock()
+            finally:
+                self.queue.task_done()
+
+    def close(self):
+        with self.lock:
+            if not self.closed:
+                self.closed = True
+                self.queue.put_nowait(None)
+
+
 class ApiHandler(BaseHTTPRequestHandler):
     server_version = "NeuroFlexDemo/1.0"
+    LOCAL_DEV_ORIGINS = {
+        "http://localhost:8081",
+        "http://localhost:8082",
+        "http://localhost:19006",
+        "http://localhost:3000",
+        "http://127.0.0.1:8081",
+        "http://127.0.0.1:8082",
+        "http://127.0.0.1:19006",
+        "http://127.0.0.1:3000",
+    }
 
     def send_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = self.headers.get("Origin")
+        if (
+            getattr(self.server, "allow_loopback_dev", False)
+            and origin in self.LOCAL_DEV_ORIGINS
+        ):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        else:
+            self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
@@ -357,18 +605,70 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def discard_request_body(self) -> None:
+        """Drain a small unread body before closing an early error response.
+
+        Without this, Windows can reset the connection before the client reads
+        the 403/404 response because the request body was never consumed.
+        """
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if 0 < length <= MAX_BODY_BYTES:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+        self.close_connection = True
+
     def do_GET(self) -> None:
+        if self.path.startswith("/api/summary-jobs/"):
+            owner = self.authorize()
+            if owner is None:
+                return
+            job_id = self.path.removeprefix("/api/summary-jobs/")
+            job = self.server.summary_jobs.get(owner, job_id)
+            if job is None:
+                self.send_json(404, {"error": "Trabajo no encontrado o expirado. Vuelve a solicitarlo."})
+            else:
+                self.send_json(200, job)
+            return
         if self.path != "/health":
             self.send_json(404, {"error": "Ruta no encontrada."})
             return
-        self.send_json(200, {"status": "ready", "model": self.server.model_name})
+        self.send_json(200, {
+            "status": "ready", "model": self.server.model_name,
+            "runtime": getattr(self.server.generator, "runtime_info", {}),
+        })
+
+    def authorize(self):
+        origin = self.headers.get("Origin")
+        try:
+            is_loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
+        except ValueError:
+            is_loopback = False
+        is_local_dev_request = (
+            getattr(self.server, "allow_loopback_dev", False)
+            and is_loopback
+            and origin in self.LOCAL_DEV_ORIGINS
+        )
+        login = self.headers.get("Tailscale-User-Login")
+        if login:
+            return "tailscale:" + login
+        if is_local_dev_request:
+            return "loopback-dev"
+        self.discard_request_body()
+        self.send_json(403, {"error": "La solicitud debe llegar mediante Tailscale Serve."})
+        return None
 
     def do_POST(self) -> None:
-        if self.path != "/api/summaries":
+        if self.path not in {"/api/summaries", "/api/summary-jobs"}:
+            self.discard_request_body()
             self.send_json(404, {"error": "Ruta no encontrada."})
             return
-        if not self.headers.get("Tailscale-User-Login"):
-            self.send_json(403, {"error": "La solicitud debe llegar mediante Tailscale Serve."})
+        owner = self.authorize()
+        if owner is None:
             return
 
         try:
@@ -381,6 +681,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             ml_prediction = payload.get("mlPrediction")
             if ml_prediction is not None and not isinstance(ml_prediction, dict):
                 raise ValueError("mlPrediction debe ser un objeto JSON o null.")
+            # Also reject non-finite values accepted by Python's JSON parser
+            # before constructing cache keys or passing data to synthesis.
+            json.dumps(payload, allow_nan=False)
             comparison = payload.get("comparison")
             if comparison is not None:
                 comparison = validate_comparison(comparison)
@@ -392,28 +695,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error)})
             return
 
-        summaries = []
-        comparison_summary = render_comparison(comparison) if comparison else None
-        try:
-            from scenes.summaries import render_input
+        if self.path == "/api/summary-jobs":
+            try:
+                job = self.server.summary_jobs.submit(owner, {
+                    "items": validated, "mlPrediction": ml_prediction, "comparison": comparison,
+                })
+            except JobQueueFull as error:
+                self.send_json(429, {"error": str(error)})
+                return
+            self.send_json(200 if job["status"] == "completed" else 202, job)
+            return
 
-            with GENERATION_LOCK:
-                for item in validated:
-                    expected = render_input(item)
-                    try:
-                        answer = self.server.generator(item)
-                    except json.JSONDecodeError:
-                        answer = None
-                    if type(answer) is dict and answer == expected:
-                        summaries.append({"summary": answer["resumen"], "source": "model_verified_template"})
-                    else:
-                        summaries.append({"summary": expected["resumen"], "source": "deterministic_fallback"})
-                session_summary = generate_session_synthesis(
-                    self.server.generator,
-                    summaries,
-                    ml_prediction,
-                    comparison_summary,
-                )
+        try:
+            response = self.server.summary_engine.summarize(
+                validated, ml_prediction, comparison,
+            )
         except (RuntimeError, OSError) as error:
             LOGGER.exception("Fallo de inferencia del modelo")
             self.send_json(503, {"error": f"El modelo no pudo completar la inferencia: {error}"})
@@ -423,9 +719,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_json(503, {"error": f"No se pudo validar la salida del modelo: {error}"})
             return
 
-        response = {"summaries": summaries, "sessionSummary": session_summary}
-        if comparison_summary is not None:
-            response["comparisonSummary"] = comparison_summary
+        LOGGER.info("Resumen completado: %s", response["performance"])
         self.send_json(200, response)
 
     def log_message(self, format_string: str, *args: object) -> None:
@@ -448,11 +742,19 @@ def main() -> None:
     )
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--onnx-dir", type=Path, help="Usa el decoder ONNX en CPU en lugar de CUDA.")
+    parser.add_argument("--threads", type=int, default=4, help="Hilos intra-op del runner ONNX.")
+    parser.add_argument(
+        "--allow-loopback-dev",
+        action="store_true",
+        help="Permite el dashboard web local sólo desde loopback y orígenes localhost conocidos.",
+    )
     args = parser.parse_args()
     if not args.model_dir or (not args.onnx_dir and not args.cache_dir):
         parser.error("Indica --model-dir y, para CUDA, --cache-dir (o NEUROFLEX_MODEL_DIR y HF_HOME).")
     if not 1024 <= args.port <= 65535:
         parser.error("--port debe estar entre 1024 y 65535.")
+    if not 1 <= args.threads <= (os.cpu_count() or 1):
+        parser.error("--threads debe estar entre 1 y el número de procesadores lógicos.")
 
     model_dir = args.model_dir.resolve()
     verify_manifest(model_dir)
@@ -460,7 +762,7 @@ def main() -> None:
     if args.onnx_dir:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from tools.onnx.infer import Generator
-        generator = Generator(args.onnx_dir)
+        generator = Generator(args.onnx_dir, threads=args.threads)
         model_name = "Qwen3-4B-ONNX-CPU"
     else:
         os.environ["HF_HOME"] = str(args.cache_dir.resolve())
@@ -470,13 +772,18 @@ def main() -> None:
     server = ThreadingHTTPServer(("127.0.0.1", args.port), ApiHandler)
     server.daemon_threads = True
     server.generator = generator
+    from scenes.summaries import render_input
+    server.summary_engine = SummaryEngine(generator, render_input)
+    server.summary_jobs = SummaryJobs(server.summary_engine)
     server.model_name = model_name
+    server.allow_loopback_dev = args.allow_loopback_dev
     LOGGER.info("Modelo cargado. API local disponible en http://127.0.0.1:%s", args.port)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         LOGGER.info("Apagando API de inferencia.")
     finally:
+        server.summary_jobs.close()
         server.server_close()
 
 

@@ -9,6 +9,8 @@ import {
 import { useCallback, useEffect, useState } from 'react';
 
 import { firestore, missingFirebaseConfig } from '../services/firebase';
+import { buildSummaryItem } from '../services/remoteAi';
+import { readPrecomputedRound } from '../services/precomputedAi';
 import {
   type CognitiveDifficulty,
   type CognitivePrediction,
@@ -149,7 +151,7 @@ function normalizeRound(
   const metrics = metricsFromRound(round);
   const combined = { ...round, ...metrics };
 
-  return {
+  const normalized: SessionRound = {
     ...combined,
     id,
     scenarioId: combined.scenarioId ?? combined.scenario_id ?? sceneId,
@@ -159,6 +161,21 @@ function normalizeRound(
     status: combined.status ?? round.status,
     metrics,
   };
+  const input = buildSummaryItem(normalized, sceneId);
+  const stored = input ? readPrecomputedRound(
+    round.ai_precomputed, input, process.env.EXPO_PUBLIC_AI_MODEL_REVISION,
+  ) : null;
+  if (stored) {
+    normalized.resumen_ia = stored.summary;
+    normalized.summarySource = stored.source;
+  } else if (round.ai_precomputed) {
+    // A precomputed value exists but no longer matches metrics/model/contract.
+    // Do not fall back to an older resumen_ia that may describe other metrics.
+    normalized.resumen_ia = undefined;
+    normalized.summarySource = undefined;
+    normalized.metrics = { ...metrics, resumen_ia: undefined, aiSummary: undefined };
+  }
+  return normalized;
 }
 
 function emptyScene(id: string, name: string): SessionScene {

@@ -1,8 +1,10 @@
 import type { SessionData, SessionRound } from '../hooks/useSessions';
+import { runSummaryJob } from './aiJobs';
+import { readPrecomputedRound } from './precomputedAi';
 
 type DataRecord = Record<string, unknown>;
 
-interface SummaryRequestItem {
+export interface SummaryRequestItem {
   scenarioId: 'puzzle' | 'memory' | 'pigeons';
   status: 'completed' | 'abandoned' | 'interrupted';
   metrics: Record<string, number | boolean | null>;
@@ -21,7 +23,7 @@ export interface ComparisonSnapshot {
   score: number | null;
   durationSeconds: number | null;
   completedRounds: number;
-  sceneScores: Array<{ name: string; score: number }>;
+  sceneScores: { name: string; score: number }[];
 }
 
 export interface SessionComparison {
@@ -34,6 +36,13 @@ export interface GeneratedSessionSummaries {
   comparisonSummary?: string;
   summaries: GeneratedRoundSummary[];
   skippedRounds: number;
+}
+
+export interface SummaryProgress {
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  completedRounds: number;
+  totalRounds: number;
+  partial: GeneratedSessionSummaries;
 }
 
 function asRecord(value: unknown): DataRecord {
@@ -154,6 +163,29 @@ export function buildSessionComparison(
   };
 }
 
+export function describeSessionComparison(comparison: SessionComparison | null): string | undefined {
+  if (!comparison) return undefined;
+  const { current, previous } = comparison;
+  const format = (value: number) => String(Math.round(value * 10) / 10);
+  const delta = (value: number) => `${value > 0 ? '+' : ''}${format(value)}`;
+  const parts: string[] = [];
+  if (current.score !== null && previous.score !== null) {
+    parts.push(`Puntaje: ${format(previous.score)} → ${format(current.score)}/100 (${delta(current.score - previous.score)}).`);
+  }
+  if (current.durationSeconds !== null && previous.durationSeconds !== null) {
+    parts.push(`Duración: ${format(previous.durationSeconds)} → ${format(current.durationSeconds)} s (${delta(current.durationSeconds - previous.durationSeconds)} s).`);
+  }
+  parts.push(`Rondas completadas: ${previous.completedRounds} → ${current.completedRounds}.`);
+  for (const scene of current.sceneScores) {
+    const prior = previous.sceneScores.find((candidate) => candidate.name === scene.name);
+    if (prior) {
+      parts.push(`${scene.name}: ${format(prior.score)} → ${format(scene.score)}/100 (${delta(scene.score - prior.score)}).`);
+    }
+  }
+  parts.push('Diferencia descriptiva, sin interpretación clínica.');
+  return parts.join(' ');
+}
+
 function roundStatus(round: SessionRound): SummaryRequestItem['status'] | null {
   const status = round.status;
   return status === 'completed' || status === 'abandoned' || status === 'interrupted'
@@ -161,7 +193,7 @@ function roundStatus(round: SessionRound): SummaryRequestItem['status'] | null {
     : null;
 }
 
-function buildSummaryItem(
+export function buildSummaryItem(
   round: SessionRound,
   sceneId: string,
 ): SummaryRequestItem | null {
@@ -280,16 +312,10 @@ function buildSummaryItem(
   };
 }
 
-function responseErrorMessage(status: number, body: unknown): string {
-  const error = asRecord(body).error;
-  return typeof error === 'string'
-    ? error
-    : `El servicio de IA respondió con estado HTTP ${status}.`;
-}
-
 export async function generateSessionSummaries(
   session: SessionData,
   previousSession: SessionData | null = null,
+  options: { signal?: AbortSignal; onProgress?: (progress: SummaryProgress) => void } = {},
 ): Promise<GeneratedSessionSummaries> {
   const endpoint = process.env.EXPO_PUBLIC_AI_API_URL;
   if (!endpoint) {
@@ -302,12 +328,18 @@ export async function generateSessionSummaries(
   } catch {
     throw new Error('EXPO_PUBLIC_AI_API_URL no es una URL válida.');
   }
-  if (url.protocol !== 'https:') {
-    throw new Error('La API remota debe usar HTTPS de Tailscale Serve.');
+  const isLoopbackHttp =
+    url.protocol === 'http:' &&
+    (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+  if (url.protocol !== 'https:' && !isLoopbackHttp) {
+    throw new Error(
+      'La API remota debe usar HTTPS de Tailscale Serve; HTTP sólo se permite en localhost.',
+    );
   }
 
   const inputs: SummaryRequestItem[] = [];
   const metadata: Omit<GeneratedRoundSummary, 'summary' | 'source'>[] = [];
+  const precomputed: (GeneratedRoundSummary | null)[] = [];
   let skippedRounds = 0;
 
   for (const scene of session.scenes) {
@@ -325,6 +357,14 @@ export async function generateSessionSummaries(
           difficulty: difficulty.label,
           roundId: round.id,
         });
+        const stored = readPrecomputedRound(
+          round.ai_precomputed, item, process.env.EXPO_PUBLIC_AI_MODEL_REVISION,
+        );
+        if (stored) {
+          precomputed[metadata.length - 1] = {
+            ...metadata[metadata.length - 1], summary: stored.summary, source: stored.source,
+          };
+        } else precomputed[metadata.length - 1] = null;
       }
     }
   }
@@ -348,34 +388,76 @@ export async function generateSessionSummaries(
 
   const comparison = buildSessionComparison(session, previousSession);
 
-  let response: Response;
-  try {
-    response = await fetch(`${url.origin}/api/summaries`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: inputs, mlPrediction, comparison }),
-    });
-  } catch (error) {
-    const detail = error instanceof Error ? ` (${error.message})` : '';
-    throw new Error(`No se pudo conectar con el modelo por Tailscale${detail}.`);
+  const missingIndexes = precomputed
+    .map((summary, index) => summary === null ? index : -1)
+    .filter((index) => index >= 0);
+  if (missingIndexes.length === 0) {
+    const scoreText = mlPrediction
+      ? ` Puntaje ML: ${mlPrediction.estimatedScore0to100}/100 (${mlPrediction.riskLabel}).`
+      : '';
+    return {
+      summaries: precomputed.filter((summary): summary is GeneratedRoundSummary => summary !== null),
+      skippedRounds,
+      sessionSummary: `${precomputed.length} ronda(s) preprocesadas y verificadas.${scoreText}`,
+      comparisonSummary: describeSessionComparison(comparison),
+    };
   }
 
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    throw new Error('La API del modelo devolvió una respuesta JSON inválida.');
-  }
-  if (!response.ok) {
-    throw new Error(responseErrorMessage(response.status, payload));
-  }
+  const missingInputs = missingIndexes.map((index) => inputs[index]);
+  const mapGeneratedSummaries = (values: unknown[]): GeneratedRoundSummary[] =>
+    values.map((value, index) => {
+      const result = asRecord(value);
+      const metadataIndex = missingIndexes[index];
+      if (
+        metadataIndex === undefined || !metadata[metadataIndex] ||
+        typeof result.summary !== 'string' ||
+        (result.source !== 'model_verified_template' && result.source !== 'deterministic_fallback')
+      ) {
+        throw new Error('La API del modelo devolvió un resumen con formato inválido.');
+      }
+      return { ...metadata[metadataIndex], summary: result.summary, source: result.source };
+    });
+
+  const mergeSummaries = (
+    values: unknown[], complete = false,
+  ): GeneratedRoundSummary[] => {
+    if (values.length > missingIndexes.length ||
+        (complete && values.length !== missingIndexes.length)) {
+      throw new Error('La API del modelo devolvió una cantidad inesperada de resúmenes.');
+    }
+    const merged = [...precomputed];
+    mapGeneratedSummaries(values).forEach((summary, index) => {
+      merged[missingIndexes[index]] = summary;
+    });
+    return merged.filter((summary): summary is GeneratedRoundSummary => summary !== null);
+  };
+
+  const payload = await runSummaryJob(url.origin, {
+    items: missingInputs, mlPrediction, comparison,
+  }, {
+    signal: options.signal,
+    onProgress: (job) => {
+      if (job.totalRounds !== missingInputs.length) {
+        throw new Error('El trabajo no coincide con la cantidad de rondas enviadas.');
+      }
+      options.onProgress?.({
+        status: job.status,
+        completedRounds: job.completedRounds,
+        totalRounds: job.totalRounds,
+        partial: {
+          summaries: mergeSummaries(job.summaries, job.status === 'completed'),
+          skippedRounds,
+        },
+      });
+    },
+  });
 
   const summaries = asRecord(payload).summaries;
-  if (!Array.isArray(summaries) || summaries.length !== metadata.length) {
+  if (!Array.isArray(summaries)) {
     throw new Error('La API del modelo devolvió una cantidad inesperada de resúmenes.');
   }
 
-  const sessionSummary =
+  const serverSummary =
     typeof asRecord(payload).sessionSummary === 'string'
       ? (asRecord(payload).sessionSummary as string)
       : undefined;
@@ -383,21 +465,18 @@ export async function generateSessionSummaries(
     typeof asRecord(payload).comparisonSummary === 'string'
       ? (asRecord(payload).comparisonSummary as string)
       : undefined;
+  const precomputedCount = precomputed.filter((summary) => summary !== null).length;
+  const partialContext =
+    precomputedCount > 0 && missingInputs.length > 0
+      ? `Síntesis de ${missingInputs.length} ronda(s) nueva(s); ${precomputedCount} precalculada(s) se muestran por separado.`
+      : undefined;
 
   return {
-    sessionSummary,
+    sessionSummary: serverSummary
+      ? `${serverSummary}${partialContext ? ` ${partialContext}` : ''}`
+      : partialContext,
     comparisonSummary,
     skippedRounds,
-    summaries: summaries.map((value, index) => {
-      const result = asRecord(value);
-      if (
-        typeof result.summary !== 'string' ||
-        (result.source !== 'model_verified_template' &&
-          result.source !== 'deterministic_fallback')
-      ) {
-        throw new Error('La API del modelo devolvió un resumen con formato inválido.');
-      }
-      return { ...metadata[index], summary: result.summary, source: result.source };
-    }),
+    summaries: mergeSummaries(summaries, true),
   };
 }
