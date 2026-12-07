@@ -1,53 +1,108 @@
-# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
-
-# dependencies
+# ==========================================
+# DEPENDENCIAS
+# ==========================================
 node_modules/
 
-# Expo
+# ==========================================
+# EXPO / REACT NATIVE
+# ==========================================
 .expo/
+.expo-shared/
 dist/
 web-build/
 expo-env.d.ts
+.metro-health-check*
+.metro-cache/
 
-# Native
+# ==========================================
+# ANDROID / IOS
+# ==========================================
+/android/
+/ios/
 .kotlin/
+.gradle/
+*.apk
+*.aab
+*.ipa
 *.orig.*
 *.jks
+*.keystore
 *.p8
 *.p12
 *.key
+*.pem
 *.mobileprovision
 
-# Metro
-.metro-health-check*
-
-# debug
-npm-debug.*
-yarn-debug.*
-yarn-error.*
-
-# macOS
-.DS_Store
-*.pem
-
-# local env files
+# ==========================================
+# VARIABLES DE ENTORNO
+# ==========================================
 .env
-.env*.local
+.env.*
+!.env.example
 
-# Python
+# ==========================================
+# AWS / FIREBASE / CREDENCIALES
+# ==========================================
+.aws/
+credentials.json
+serviceAccountKey.json
+*-firebase-adminsdk-*.json
+.firebase/
+firebase-debug.log
+firestore-debug.log
+
+# ==========================================
+# PYTHON
+# ==========================================
 __pycache__/
-*.pyc
+*.py[cod]
+.venv/
+venv/
+qwen-venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
 
-# Local ONNX exports and inference environment
+# ==========================================
+# INTELIGENCIA ARTIFICIAL / ONNX
+# ==========================================
 /modelo_qwen_onnx/
 /modelo_qwen_onnx_int8/
 /neuroflex-onnx-artifacts/
+/cache-training/
+/checkpoints/
+/runs/
+/wandb/
+*.safetensors
+*.gguf
 
-# typescript
+# ==========================================
+# TYPESCRIPT
+# ==========================================
 *.tsbuildinfo
 
-example
+# ==========================================
+# LOGS Y PRUEBAS
+# ==========================================
+*.log
+coverage/
+.cache/
+.eslintcache
 
-# generated native folders
-/ios
-/android
+# ==========================================
+# SISTEMA OPERATIVO
+# ==========================================
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.tmp
+
+# ==========================================
+# EDITORES
+# ==========================================
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
