@@ -21,6 +21,8 @@ interface CognitoAuthenticationResult {
 
 interface CognitoResponse {
   AuthenticationResult?: CognitoAuthenticationResult;
+  ChallengeName?: string; // <-- NUEVO
+  Session?: string;       // <-- NUEVO
   __type?: string;
   message?: string;
   Message?: string;
@@ -103,7 +105,8 @@ export async function signInSpecialist(
   password: string,
 ): Promise<DashboardSession> {
   const { clientId } = cognitoConfig();
-  const response = await cognitoRequest('InitiateAuth', {
+  
+  let response = await cognitoRequest('InitiateAuth', {
     AuthFlow: 'USER_PASSWORD_AUTH',
     ClientId: clientId,
     AuthParameters: {
@@ -111,6 +114,21 @@ export async function signInSpecialist(
       PASSWORD: password,
     },
   });
+
+  // 🔥 NUEVO: Manejo del desafío NEW_PASSWORD_REQUIRED
+  if (response.ChallengeName === 'NEW_PASSWORD_REQUIRED') {
+    console.log('Manejando desafío NEW_PASSWORD_REQUIRED...');
+    response = await cognitoRequest('RespondToAuthChallenge', {
+      ChallengeName: 'NEW_PASSWORD_REQUIRED',
+      ClientId: clientId,
+      Session: response.Session,
+      ChallengeResponses: {
+        USERNAME: email.trim(),
+        NEW_PASSWORD: password, // Usamos la misma contraseña para salir del bucle
+      },
+    });
+  }
+
   const session = toDashboardSession(
     email.trim(),
     response.AuthenticationResult ?? {},
@@ -212,5 +230,19 @@ export async function confirmPreSession(
   const payload = (await response.json()) as { error?: string };
   if (!response.ok) {
     throw new Error(payload.error ?? 'No se pudo confirmar el código de Unity.');
+  }
+}
+
+export async function finalizeSessionFromDashboard(
+  sessionId: string,
+): Promise<void> {
+  const response = await dashboardApiFetch('/sessions/close', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, reason: 'dashboard' }),
+  });
+  const payload = (await response.json()) as { error?: string };
+  if (!response.ok) {
+    throw new Error(payload.error ?? 'No se pudo finalizar la sesión.');
   }
 }

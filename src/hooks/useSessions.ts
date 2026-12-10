@@ -40,6 +40,12 @@ export interface SessionData extends DataRecord {
   tag?: string;
   status?: 'ACTIVE' | 'COMPLETED' | string;
   event_count?: number;
+  pendingMetrics?: number;
+  metricsSyncState?: 'pending' | 'synced' | 'awaiting_vr' | string;
+  closureReason?: string;
+  closureNote?: string;
+  endedBy?: string;
+  endedAt?: string;
   scenes: SessionScene[];
   cognitiveScore: CognitivePrediction | null;
   metricas: {
@@ -325,6 +331,12 @@ async function loadSessions(): Promise<SessionData[]> {
       timestamp: sessionDate?.toISOString(),
       status,
       event_count: numberValue(data.eventCount) ?? 0,
+      pendingMetrics: numberValue(data.pendingMetrics) ?? 0,
+      metricsSyncState: stringValue(data.metricsSyncState, ''),
+      closureReason: stringValue(data.closureReason, ''),
+      closureNote: stringValue(data.closureNote, ''),
+      endedBy: stringValue(data.endedBy, ''),
+      endedAt: stringValue(data.endedAt, ''),
       scenes,
       cognitiveScore,
       metricas: {

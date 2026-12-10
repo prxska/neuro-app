@@ -53,7 +53,7 @@ import {
   type GeneratedSessionSummaries,
 } from '../services/remoteAi';
 import { downloadSessionReport } from '../services/sessionReport';
-import { confirmPreSession, DASHBOARD_SESSION_KEY } from '../services/awsApi';
+import { confirmPreSession, DASHBOARD_SESSION_KEY, finalizeSessionFromDashboard } from '../services/awsApi';
 
 
 
@@ -122,6 +122,39 @@ function sceneIcon(sceneId: string): string {
   if (sceneId === 'memory') return '🃏';
   if (sceneId === 'pigeons') return '🕊️';
   return '🎮';
+}
+
+function closureReasonLabel(reason?: string): string {
+  if (reason === 'surrendered') return 'Retiro del participante';
+  if (reason === 'completed') return 'Actividad completada';
+  if (reason === 'dashboard') return 'Cierre manual del especialista';
+  if (reason === 'interrupted') return 'Sesión interrumpida';
+  return reason || 'Sin motivo registrado';
+}
+
+function endedByLabel(endedBy?: string): string {
+  if (endedBy === 'unity') return 'Visor Unity';
+  if (endedBy === 'dashboard') return 'Dashboard del especialista';
+  return endedBy || 'No registrado';
+}
+
+function closureNoteLabel(note?: string): string {
+  if (note === 'malestar_dolor') return 'Malestar o dolor';
+  if (note === 'cansancio') return 'Cansancio';
+  if (note === 'decision_participante') return 'Decisión del participante';
+  if (note === 'problema_tecnico') return 'Problema técnico';
+  if (note?.startsWith('Cierre desde dashboard')) return note;
+  return note || '';
+}
+
+function metricsSyncLabel(session: SessionData): string {
+  const pending = session.pendingMetrics ?? 0;
+  if (pending > 0) return `Métricas pendientes de sincronizar: ${pending}`;
+  if (session.metricsSyncState === 'awaiting_vr') {
+    return 'Pendiente de confirmación del visor';
+  }
+  if (session.metricsSyncState === 'synced') return 'Métricas sincronizadas';
+  return 'Sin métricas pendientes';
 }
 
 
@@ -306,6 +339,13 @@ export default function DashboardScreen() {
   const [pairingError, setPairingError] = useState('');
   const [confirmingPairing, setConfirmingPairing] = useState(false);
 
+  const [confirmingFinalizeId, setConfirmingFinalizeId] = useState<string | null>(null);
+  const [finalizingSessionId, setFinalizingSessionId] = useState<string | null>(null);
+  const [finalizeError, setFinalizeError] = useState<{
+    sessionId: string;
+    message: string;
+  } | null>(null);
+
   const roleConfig = ROLE_CONFIG[activeRole];
 
 
@@ -422,6 +462,27 @@ const allSessions = savedSessions;
       );
     } finally {
       setConfirmingPairing(false);
+    }
+  };
+
+  const handleFinalizeSession = async (session: SessionData) => {
+    if (finalizingSessionId) return;
+    setFinalizingSessionId(session.session_id);
+    setFinalizeError(null);
+    try {
+      await finalizeSessionFromDashboard(session.session_id);
+      setConfirmingFinalizeId(null);
+      await refetch();
+    } catch (error) {
+      setFinalizeError({
+        sessionId: session.session_id,
+        message:
+          error instanceof Error
+            ? error.message
+            : 'No se pudo finalizar la sesión desde el dashboard.',
+      });
+    } finally {
+      setFinalizingSessionId(null);
     }
   };
 
@@ -928,6 +989,9 @@ const allSessions = savedSessions;
                         <Text style={styles.activeBadgeText}>ACTIVA</Text>
                       </View>
                     </View>
+                    <Text selectable style={styles.sessionFullId}>
+                      ID completo: {session.session_id}
+                    </Text>
                     <Text style={styles.sessionSubText}>Participante: {session.participante_id}</Text>
                     <Text style={styles.sessionSubText}>
                       Eventos recibidos: {session.event_count ?? 0} · Rondas guardadas: {session.scenes.reduce(
@@ -941,6 +1005,77 @@ const allSessions = savedSessions;
                         ? new Date(session.timestamp).toLocaleString('es-CL')
                         : 'en espera de datos'}
                     </Text>
+                    <Text
+                      style={
+                        (session.pendingMetrics ?? 0) > 0
+                          ? styles.metricsPendingText
+                          : styles.metricsSyncedText
+                      }
+                    >
+                      {metricsSyncLabel(session)}
+                    </Text>
+
+                    {confirmingFinalizeId === session.session_id ? (
+                      <View style={styles.finalizeConfirmBox}>
+                        <Text style={styles.finalizeConfirmText}>
+                          ¿Finalizar la sesión de {session.participante_id}?
+                        </Text>
+                        <Text selectable style={styles.finalizeConfirmSessionId}>
+                          {session.session_id}
+                        </Text>
+                        <Text style={styles.finalizeConfirmHint}>
+                          El visor podrá sincronizar las métricas pendientes al reconectar.
+                        </Text>
+                        <View style={styles.finalizeConfirmActions}>
+                          <TouchableOpacity
+                            style={[
+                              styles.finalizeConfirmButton,
+                              finalizingSessionId === session.session_id &&
+                                styles.finalizeButtonDisabled,
+                            ]}
+                            onPress={() => handleFinalizeSession(session)}
+                            disabled={finalizingSessionId !== null}
+                            activeOpacity={0.85}
+                          >
+                            {finalizingSessionId === session.session_id ? (
+                              <ActivityIndicator size="small" color="#052E3F" />
+                            ) : (
+                              <Text style={styles.finalizeConfirmButtonText}>Confirmar cierre</Text>
+                            )}
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={styles.finalizeCancelButton}
+                            onPress={() => setConfirmingFinalizeId(null)}
+                            disabled={finalizingSessionId !== null}
+                            activeOpacity={0.85}
+                          >
+                            <Text style={styles.finalizeCancelButtonText}>Cancelar</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    ) : (
+                      <TouchableOpacity
+                        style={[
+                          styles.finalizeSessionButton,
+                          finalizingSessionId === session.session_id &&
+                            styles.finalizeButtonDisabled,
+                        ]}
+                        onPress={() => {
+                          setFinalizeError(null);
+                          setConfirmingFinalizeId(session.session_id);
+                        }}
+                        disabled={finalizingSessionId !== null}
+                        activeOpacity={0.85}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Finalizar sesión ${session.session_id}`}
+                      >
+                        <Ionicons name="stop-circle-outline" size={15} color="#FEE2E2" />
+                        <Text style={styles.finalizeSessionButtonText}>Finalizar sesión</Text>
+                      </TouchableOpacity>
+                    )}
+                    {finalizeError?.sessionId === session.session_id ? (
+                      <Text style={styles.finalizeErrorText}>{finalizeError.message}</Text>
+                    ) : null}
                   </View>
                 ))
               )}
@@ -1077,6 +1212,32 @@ const allSessions = savedSessions;
                       <Text style={styles.sessionSubText}>
                         Participante: {item.participante_id}
                       </Text>
+                      {item.closureReason ? (
+                        <Text style={styles.sessionSubText}>
+                          Cierre: {closureReasonLabel(item.closureReason)} · {endedByLabel(item.endedBy)}
+                        </Text>
+                      ) : null}
+                      {item.endedAt ? (
+                        <Text style={styles.sessionSubText}>
+                          Finalizada: {new Date(item.endedAt).toLocaleString('es-CL')}
+                        </Text>
+                      ) : null}
+                      {item.closureNote ? (
+                        <Text style={styles.sessionSubText}>
+                          Detalle del cierre: {closureNoteLabel(item.closureNote)}
+                        </Text>
+                      ) : null}
+                      {item.metricsSyncState || (item.pendingMetrics ?? 0) > 0 ? (
+                        <Text
+                          style={
+                            (item.pendingMetrics ?? 0) > 0
+                              ? styles.metricsPendingText
+                              : styles.metricsSyncedText
+                          }
+                        >
+                          {metricsSyncLabel(item)}
+                        </Text>
+                      ) : null}
 
                       <View style={styles.modelScoreRow}>
                         <View style={styles.modelScoreContent}>
@@ -1746,6 +1907,21 @@ const styles = StyleSheet.create({
   activeSessionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   activeBadge: { backgroundColor: 'rgba(16, 185, 129, 0.22)', borderWidth: 1, borderColor: 'rgba(52, 211, 153, 0.5)', borderRadius: 10, paddingHorizontal: 8, paddingVertical: 4 },
   activeBadgeText: { color: '#6EE7B7', fontWeight: '900', fontSize: 9, letterSpacing: 0.4 },
+  metricsPendingText: { color: '#FDE68A', fontSize: 11, fontWeight: '700', marginTop: 6, lineHeight: 16 },
+  metricsSyncedText: { color: '#6EE7B7', fontSize: 11, fontWeight: '700', marginTop: 6, lineHeight: 16 },
+  finalizeSessionButton: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, marginTop: 11, paddingVertical: 10, paddingHorizontal: 12, borderRadius: 13, backgroundColor: 'rgba(190, 18, 60, 0.78)', borderWidth: 1, borderColor: 'rgba(251, 113, 133, 0.65)' },
+  finalizeSessionButtonText: { color: '#FEE2E2', fontSize: 12, fontWeight: '800', letterSpacing: 0.2 },
+  finalizeButtonDisabled: { opacity: 0.55 },
+  finalizeConfirmBox: { marginTop: 11, padding: 12, borderRadius: 14, backgroundColor: 'rgba(69, 10, 30, 0.58)', borderWidth: 1, borderColor: 'rgba(251, 113, 133, 0.55)' },
+  finalizeConfirmText: { color: '#FEE2E2', fontSize: 12, fontWeight: '800', lineHeight: 17 },
+  finalizeConfirmSessionId: { color: '#FECDD3', fontSize: 10, lineHeight: 15, fontFamily: 'monospace', marginTop: 5 },
+  finalizeConfirmHint: { color: '#FECDD3', fontSize: 10, lineHeight: 15, marginTop: 6 },
+  finalizeConfirmActions: { flexDirection: 'row', gap: 8, marginTop: 10 },
+  finalizeConfirmButton: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 9, borderRadius: 11, backgroundColor: '#FDA4AF' },
+  finalizeConfirmButtonText: { color: '#052E3F', fontSize: 11, fontWeight: '900' },
+  finalizeCancelButton: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 9, borderRadius: 11, backgroundColor: 'rgba(148, 163, 184, 0.22)', borderWidth: 1, borderColor: 'rgba(203, 213, 225, 0.35)' },
+  finalizeCancelButtonText: { color: '#E2E8F0', fontSize: 11, fontWeight: '800' },
+  finalizeErrorText: { color: '#FDA4AF', fontSize: 10, lineHeight: 15, marginTop: 7 },
   sessionCardExpanded: { zIndex: 100, elevation: 20 },
   sessionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   sessionIdentity: { flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0, marginRight: 8 },
