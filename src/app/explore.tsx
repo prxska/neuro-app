@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ActivityIndicator, FlatList, Platform, RefreshControl, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Platform, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ThemedText } from '@/components/themed-text';
@@ -18,6 +18,8 @@ export default function TabTwoScreen() {
 
   const [refreshing, setRefreshing] = useState(false);
   const { sessions, loading, error, refetch } = useSessions();
+  const activeSessions = sessions.filter((session) => session.status === 'ACTIVE');
+  const savedSessions = sessions.filter((session) => session.status !== 'ACTIVE');
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -45,7 +47,7 @@ export default function TabTwoScreen() {
       <ThemedView style={[styles.scrollView, styles.centerContent, { backgroundColor: theme.background }]}>
         <ActivityIndicator size="large" color="#0284c7" />
         <ThemedText style={{ marginTop: Spacing.two }} themeColor="textSecondary">
-          Consultando sesiones en Firebase Firestore...
+          Consultando sesiones en AWS...
         </ThemedText>
       </ThemedView>
     );
@@ -55,7 +57,7 @@ export default function TabTwoScreen() {
     return (
       <ThemedView style={[styles.scrollView, styles.centerContent, { backgroundColor: theme.background }]}>
         <ThemedText type="subtitle" style={{ color: '#f87171' }}>
-          Error al consultar Firebase
+          Error al consultar AWS
         </ThemedText>
         <ThemedText style={{ marginTop: Spacing.one, textAlign: 'center' }} themeColor="textSecondary">
           {error}
@@ -68,33 +70,46 @@ export default function TabTwoScreen() {
     <ThemedView style={[styles.scrollView, { backgroundColor: theme.background }]}>
       <ThemedView style={[styles.container, contentPlatformStyle]}>
         <ThemedView style={styles.titleContainer}>
-          <ThemedText type="subtitle">Telemetría de Sesiones VR</ThemedText>
+          <ThemedText type="subtitle">Sesiones VR</ThemedText>
           <ThemedText style={styles.centerText} themeColor="textSecondary">
-            Firebase Firestore • {sessions.length} sesión(es)
+            AWS • {activeSessions.length} activa(s) · {savedSessions.length} finalizada(s)
           </ThemedText>
         </ThemedView>
 
-        <FlatList
-          data={sessions}
-          keyExtractor={(item: any) => item.session_id}
+        <ScrollView
           contentContainerStyle={styles.listContainer}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#0284c7" />
           }
-          ListEmptyComponent={
-            <ThemedView type="backgroundElement" style={styles.emptyCard}>
-              <ThemedText style={styles.emptyCardTitle}>
-                Sin sesiones guardadas en Firestore
-              </ThemedText>
-              <ThemedText style={styles.emptyCardText}>
-                Las sesiones disponibles aparecerán aquí al guardarse en Firebase.
-              </ThemedText>
+        >
+          <ThemedText type="subtitle">Sesiones activas ({activeSessions.length})</ThemedText>
+          {activeSessions.map((item) => (
+            <ThemedView key={item.session_id} type="backgroundElement" style={styles.card}>
+              <View style={styles.cardHeader}>
+                <ThemedText style={styles.cardTitle}>{item.session_id}</ThemedText>
+                <ThemedText style={[styles.badge, { color: '#4ade80' }]}>ACTIVA</ThemedText>
+              </View>
+              <ThemedText style={styles.regularText}>Participante: {item.participante_id}</ThemedText>
+              <ThemedText style={styles.regularText}>Eventos recibidos: {item.event_count ?? 0}</ThemedText>
             </ThemedView>
-          }
-          renderItem={({ item }: { item: any }) => {
+          ))}
+          {activeSessions.length === 0 ? (
+            <ThemedView type="backgroundElement" style={styles.emptyCard}>
+              <ThemedText style={styles.emptyCardText}>No hay sesiones en curso.</ThemedText>
+            </ThemedView>
+          ) : null}
+
+          <ThemedText type="subtitle" style={{ marginTop: Spacing.three }}>
+            Sesiones finalizadas ({savedSessions.length})
+          </ThemedText>
+          {savedSessions.map((item) => {
             const isHard = item.scene_config_id?.includes('HARD');
+            const score = item.metricas?.score;
+            const averageHeartRate = item.metricas?.avg_hr;
+            const tenantId =
+              typeof item.tenant_id === 'string' ? item.tenant_id : '';
             return (
-              <ThemedView type="backgroundElement" style={styles.card}>
+              <ThemedView key={item.session_id} type="backgroundElement" style={styles.card}>
                 <View style={styles.cardHeader}>
                   <ThemedText style={styles.cardTitle}>
                     {item.session_id}
@@ -108,27 +123,34 @@ export default function TabTwoScreen() {
                 <ThemedText style={styles.regularText}>Duración: {item.duracion_seg ?? 0} seg</ThemedText>
 
                 <View style={styles.metricsRow}>
-                  {item.metricas?.score !== undefined && (
+                  {typeof score === 'number' && (
                     <ThemedText style={styles.scoreText}>
-                      Puntaje: {item.metricas.score} pts
+                      Puntaje: {score} pts
                     </ThemedText>
                   )}
-                  {item.metricas?.avg_hr !== undefined && (
+                  {typeof averageHeartRate === 'number' && (
                     <ThemedText style={styles.hrText}>
-                      FC Promedio: {item.metricas.avg_hr} bpm
+                      FC Promedio: {averageHeartRate} bpm
                     </ThemedText>
                   )}
                 </View>
 
-                {item.tenant_id && (
+                {tenantId ? (
                   <ThemedText style={styles.tenantFooter}>
-                    Tenant: {item.tenant_id}
+                    Tenant: {tenantId}
                   </ThemedText>
-                )}
+                ) : null}
               </ThemedView>
             );
-          }}
-        />
+          })}
+          {savedSessions.length === 0 ? (
+            <ThemedView type="backgroundElement" style={styles.emptyCard}>
+              <ThemedText style={styles.emptyCardText}>
+                Las sesiones aparecerán aquí al finalizar en Unity.
+              </ThemedText>
+            </ThemedView>
+          ) : null}
+        </ScrollView>
       </ThemedView>
     </ThemedView>
   );

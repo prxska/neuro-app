@@ -4,7 +4,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 
 import { router } from 'expo-router';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 
 
@@ -37,6 +37,7 @@ import {
 
 
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { DASHBOARD_SESSION_KEY, signInSpecialist } from '../services/awsApi';
 
 
 
@@ -50,9 +51,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 const AuroraBackground = () => {
 
-  const opacity1 = useRef(new Animated.Value(0.65)).current;
+  const [opacity1] = useState(() => new Animated.Value(0.65));
 
-  const opacity2 = useRef(new Animated.Value(0.4)).current;
+  const [opacity2] = useState(() => new Animated.Value(0.4));
 
 
 
@@ -306,7 +307,7 @@ style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}
 
 export default function LoginScreen() {
 
-  const [email, setEmail] = useState('demo@neuroflex.test');
+  const [email, setEmail] = useState('');
 
   const [password, setPassword] = useState('');
 
@@ -341,23 +342,19 @@ export default function LoginScreen() {
 
 
     try {
-      const userSession = {
-        email: email.trim(),
-        role: 'Especialista',
-        isLoggedIn: true,
-      };
+      const userSession = await signInSpecialist(email, password);
 
       await AsyncStorage.setItem(
-        'user_session',
+        DASHBOARD_SESSION_KEY,
         JSON.stringify(userSession)
       );
 
       router.replace('/');
     } catch (error) {
-      console.error('No se pudo guardar la sesión de demostración:', error);
+      console.error('No se pudo iniciar sesión en Cognito:', error);
       Alert.alert(
         'Error de sesión',
-        error instanceof Error ? error.message : 'No se pudo iniciar la demostración.',
+        error instanceof Error ? error.message : 'No se pudo autenticar al especialista.',
       );
     } finally {
       setLoading(false);
@@ -436,7 +433,7 @@ export default function LoginScreen() {
 
             <Text style={styles.subtitle}>
 
-              Demo local · sin validar credenciales
+              Acceso seguro para especialistas
 
             </Text>
 
@@ -466,7 +463,7 @@ export default function LoginScreen() {
 
               // 🔥 PLACEHOLDER ACTUALIZADO
 
-              placeholder="demo@neuroflex.test"
+              placeholder="especialista@institucion.cl"
 
               placeholderTextColor="#64748B"
 

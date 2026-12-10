@@ -6,7 +6,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 
 import { router } from 'expo-router';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import {
   ActivityIndicator,
@@ -46,7 +46,6 @@ import type {
 import {
   buildMlDiagnostic,
   estimateRoundBreakdown,
-  predictCognitivePerformance,
 } from '../services/cognitiveModel';
 import {
   findPreviousSession,
@@ -54,6 +53,7 @@ import {
   type GeneratedSessionSummaries,
 } from '../services/remoteAi';
 import { downloadSessionReport } from '../services/sessionReport';
+import { confirmPreSession, DASHBOARD_SESSION_KEY } from '../services/awsApi';
 
 
 
@@ -284,7 +284,7 @@ const INITIAL_DEMO_PROFILES: DemoProfile[] = [
 
 export default function DashboardScreen() {
 
-  const [activeRole, setActiveRole] = useState<UserRole>('Admin Plataforma');
+  const activeRole: UserRole = 'Especialista';
 
   const [activeTab, setActiveTab] = useState<TabType>('Métricas');
 
@@ -300,23 +300,20 @@ export default function DashboardScreen() {
   const [newProfileRole, setNewProfileRole] = useState<UserRole>('Especialista');
   const [newProfileCenter, setNewProfileCenter] = useState('CESFAM Norte');
 
-  const [demoSessions, setDemoSessions] = useState<SessionData[]>([]);
   const [showSessionForm, setShowSessionForm] = useState(false);
   const [newSessionPatient, setNewSessionPatient] = useState('');
-  const [newSessionScene, setNewSessionScene] = useState<'puzzle' | 'memory' | 'pigeons'>('puzzle');
+  const [pairingCode, setPairingCode] = useState('');
+  const [pairingError, setPairingError] = useState('');
+  const [confirmingPairing, setConfirmingPairing] = useState(false);
 
   const roleConfig = ROLE_CONFIG[activeRole];
 
 
 
 const { sessions, loading: sessionsLoading, error: sessionsError, refetch } = useSessions();
-const allSessions = [...demoSessions, ...sessions];
-
-  useEffect(() => {
-    if (activeTab === 'Costos y Nube' && !roleConfig.canViewCosts) {
-      setActiveTab('Métricas');
-    }
-  }, [activeTab, roleConfig.canViewCosts]);
+const activeSessions = sessions.filter((session) => session.status === 'ACTIVE');
+const savedSessions = sessions.filter((session) => session.status !== 'ACTIVE');
+const allSessions = savedSessions;
 
   // Estado para manejar qué tarjeta tiene la burbuja abierta
 
@@ -334,8 +331,8 @@ const allSessions = [...demoSessions, ...sessions];
   } | null>(null);
   const [aiGenerationSessionId, setAiGenerationSessionId] = useState<string | null>(null);
   const [aiProgressText, setAiProgressText] = useState('');
-  const aiRequest = useRef<AbortController | null>(null);
-  useEffect(() => () => aiRequest.current?.abort(), []);
+  const [aiRequest, setAiRequest] = useState<AbortController | null>(null);
+  useEffect(() => () => aiRequest?.abort(), [aiRequest]);
   const [aiGenerationError, setAiGenerationError] = useState<{
     sessionId: string;
     message: string;
@@ -343,47 +340,41 @@ const allSessions = [...demoSessions, ...sessions];
   const [generatedAiSummaries, setGeneratedAiSummaries] = useState<
     Record<string, GeneratedSessionSummaries>
   >({});
-  const bubbleAnim = useRef(new Animated.Value(0)).current;
+  const [bubbleAnim] = useState(() => new Animated.Value(0));
 
 
 
   useEffect(() => {
+    let active = true;
+    const redirectToLogin = () => {
+      if (active) router.replace('/login');
+    };
 
-    checkSession();
-
-  }, []);
-
-
-
-  const checkSession = async () => {
-
-    try {
-
-      const session = await AsyncStorage.getItem('user_session');
-
-      if (!session) {
-
-        router.replace('/login');
-
-      } else {
+    AsyncStorage.getItem(DASHBOARD_SESSION_KEY)
+      .then(async (session) => {
+        if (!active) return;
+        if (!session) {
+          redirectToLogin();
+          return;
+        }
 
         const parsed = JSON.parse(session);
-
+        if (parsed.role !== 'Especialista' || !parsed.accessToken) {
+          await AsyncStorage.removeItem(DASHBOARD_SESSION_KEY);
+          redirectToLogin();
+          return;
+        }
         setUserEmail(parsed.email || '');
+      })
+      .catch(redirectToLogin)
+      .finally(() => {
+        if (active) setIsCheckingAuth(false);
+      });
 
-      }
-
-    } catch (e) {
-
-      router.replace('/login');
-
-    } finally {
-
-      setIsCheckingAuth(false);
-
-    }
-
-  };
+    return () => {
+      active = false;
+    };
+  }, []);
 
 
 
@@ -409,6 +400,29 @@ const allSessions = [...demoSessions, ...sessions];
 
     setRefreshing(false);
 
+  };
+
+  const handleConfirmPairingCode = async () => {
+    if (confirmingPairing) return;
+    if (!pairingCode.trim() || !newSessionPatient.trim()) {
+      setPairingError('Escribe el código de Unity y el ID del participante.');
+      return;
+    }
+    setConfirmingPairing(true);
+    setPairingError('');
+    try {
+      await confirmPreSession(pairingCode, newSessionPatient);
+      setPairingCode('');
+      setNewSessionPatient('');
+      setShowSessionForm(false);
+      await refetch();
+    } catch (error) {
+      setPairingError(
+        error instanceof Error ? error.message : 'No se pudo vincular la sesión.',
+      );
+    } finally {
+      setConfirmingPairing(false);
+    }
   };
 
 
@@ -491,9 +505,9 @@ const allSessions = [...demoSessions, ...sessions];
   };
 
   const handleGenerateAiSummaries = async (session: SessionData) => {
-    if (aiRequest.current) return;
+    if (aiRequest) return;
     const controller = new AbortController();
-    aiRequest.current = controller;
+    setAiRequest(controller);
     setAiGenerationSessionId(session.session_id);
     setAiProgressText('Enviando métricas…');
     setAiGenerationError(null);
@@ -527,7 +541,7 @@ const allSessions = [...demoSessions, ...sessions];
             : 'No se pudo generar el resumen con el modelo remoto.',
       });
     } finally {
-      aiRequest.current = null;
+      setAiRequest(null);
       if (!controller.signal.aborted) {
         setAiGenerationSessionId(null);
         setAiProgressText('');
@@ -537,11 +551,11 @@ const allSessions = [...demoSessions, ...sessions];
 
 
 
-  const totalSesiones = allSessions.length;
+  const totalSesiones = savedSessions.length;
 
   const scorePromedio = totalSesiones > 0 
 
-    ? Math.round(allSessions.reduce((acc, s) => acc + (s.metricas?.score || 0), 0) / totalSesiones) 
+    ? Math.round(savedSessions.reduce((acc, s) => acc + (s.metricas?.score || 0), 0) / totalSesiones)
 
     : 0;
 
@@ -575,104 +589,6 @@ const allSessions = [...demoSessions, ...sessions];
       current.map((p) => (p.id === id ? { ...p, active: !p.active } : p)),
     );
   };
-
-  const handleCreateDemoSession = () => {
-    const patient = newSessionPatient.trim() || `paciente-demo-${demoSessions.length + 1}`;
-    const sessionId = `demo-${Date.now()}`;
-    const sceneName =
-      newSessionScene === 'puzzle'
-        ? 'Biblioteca'
-        : newSessionScene === 'memory'
-          ? 'Memoria'
-          : 'Palomas';
-    const sampleRound: SessionRound =
-      newSessionScene === 'puzzle'
-        ? {
-            id: 'r-1',
-            status: 'completed',
-            activeTimeMs: 41000,
-            totalPieces: 6,
-            correctPlacements: 6,
-            incorrectPlacements: 1,
-            aidsUsed: 0,
-            cognitiveScore: null,
-          }
-        : newSessionScene === 'memory'
-          ? {
-              id: 'r-1',
-              status: 'completed',
-              activeTimeMs: 36000,
-              correctPairAttempts: 6,
-              incorrectPairAttempts: 2,
-              totalCards: 12,
-              pairsFound: 6,
-              totalPairs: 6,
-              aidsUsed: 1,
-              cognitiveScore: null,
-            }
-          : {
-              id: 'r-1',
-              status: 'completed',
-              actualPigeonCount: 5,
-              userPigeonCount: 5,
-              responseTimeMs: 2400,
-              pigeonsHiddenAt: new Date(Date.now() - 3200).toISOString(),
-              answerEnabledAt: new Date(Date.now() - 2600).toISOString(),
-              answerSubmittedAt: new Date().toISOString(),
-              cognitiveScore: null,
-            };
-
-    const sceneList: SessionScene[] = [
-      {
-        id: newSessionScene,
-        scenario_id: newSessionScene,
-        name: sceneName,
-        cognitiveScore: null,
-        difficulties: [
-          {
-            id: '0',
-            label: 'Nivel 1',
-            cognitiveScore: null,
-            rounds: [sampleRound],
-          },
-        ],
-      },
-    ];
-    const cognitiveScore = predictCognitivePerformance(sceneList);
-    sceneList[0].cognitiveScore = cognitiveScore;
-    sceneList[0].difficulties[0].cognitiveScore = cognitiveScore;
-
-    const created: SessionData = {
-      session_id: sessionId,
-      session_id_short: sessionId.slice(-6),
-      participante_id: patient,
-      fecha_inicio: new Date().toISOString(),
-      scene_config_id: newSessionScene,
-      duracion_seg: 240,
-      duracion_minutos: 4,
-      experiencia: sceneName,
-      dificultad: 'Nivel 1',
-      tag: 'Demo en vivo',
-      estado_ronda: 'completed',
-      metricas: {
-        score: cognitiveScore ? Math.round(cognitiveScore.estimatedScore0to100) : 0,
-        detalle_escenas: [],
-      },
-      cognitiveScore,
-      scenes: sceneList,
-      resumen_ia: null,
-    };
-
-    setDemoSessions((current) => [created, ...current]);
-    setNewSessionPatient('');
-    setShowSessionForm(false);
-  };
-
-
-
-  const roles: UserRole[] = ['Admin Plataforma', 'Admin Institución', 'Especialista', 'Auditor'];
-
-
 
   const allTabs: TabItem[] = [
 
@@ -756,50 +672,6 @@ const allSessions = [...demoSessions, ...sessions];
 
 
 
-        {/* Selector de Rol */}
-
-        <View style={styles.roleContainer}>
-
-          <Text style={styles.sectionLabel}>Rol Activo:</Text>
-
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-
-            {roles.map((role) => (
-
-              <TouchableOpacity
-
-                key={role}
-
-                style={[styles.roleChip, activeRole === role && styles.roleChipActive]}
-
-                onPress={() => setActiveRole(role)}
-
-              >
-
-                <Text style={[styles.roleText, activeRole === role && styles.roleTextActive]}>
-
-                  {role}
-
-                </Text>
-
-              </TouchableOpacity>
-
-            ))}
-
-          </ScrollView>
-
-          <View style={styles.roleScopeBanner}>
-            <Ionicons name="shield-checkmark-outline" size={13} color="#7DD3FC" />
-            <Text style={styles.roleScopeText}>
-              <Text style={styles.roleScopeStrong}>{roleConfig.scope}: </Text>
-              {roleConfig.summary}
-            </Text>
-          </View>
-
-        </View>
-
-
-
         {/* Contenido Principal */}
 
         <ScrollView
@@ -852,13 +724,11 @@ const allSessions = [...demoSessions, ...sessions];
 
               <View style={styles.infoBox}>
 
-                <Text style={styles.infoTitle}>Modo de demostración Firebase</Text>
+                <Text style={styles.infoTitle}>Datos clínicos protegidos por AWS</Text>
 
-                <Text style={styles.infoDetail}>Datos consultados desde Firebase Firestore</Text>
+                <Text style={styles.infoDetail}>Sesiones vinculadas al especialista autenticado.</Text>
 
-                <Text style={styles.infoDetail}>Solo lectura: las sesiones no se modifican</Text>
-
-                <Text style={styles.infoDetail}>El acceso a datos depende de las reglas de Firestore.</Text>
+                <Text style={styles.infoDetail}>Las sesiones activas se actualizan mientras Unity transmite eventos.</Text>
 
               </View>
 
@@ -970,15 +840,6 @@ const allSessions = [...demoSessions, ...sessions];
                 </View>
               ) : null}
 
-              {activeRole === 'Auditor' ? (
-                <View style={styles.rbacCard}>
-                  <Text style={styles.rbacTitle}>Panel de Auditoría · Solo lectura</Text>
-                  <Text style={styles.rbacSubtitle}>
-                    Puedes revisar métricas globales y exportar informes PDF individuales en la pestaña Sesiones VR. Las funciones de creación y edición permanecen bloqueadas para este rol.
-                  </Text>
-                </View>
-              ) : null}
-
             </View>
 
           )}
@@ -993,7 +854,7 @@ const allSessions = [...demoSessions, ...sessions];
 
               <View style={styles.sessionsToolbar}>
                 <Text style={[styles.cardHeaderTitle, { marginBottom: 0, flex: 1 }]}>
-                  Sesiones VR ({allSessions.length})
+                  Sesiones VR ({sessions.length})
                 </Text>
                 {roleConfig.canCreateSessions ? (
                   <TouchableOpacity
@@ -1003,54 +864,86 @@ const allSessions = [...demoSessions, ...sessions];
                   >
                     <Ionicons name={showSessionForm ? 'close' : 'add-circle-outline'} size={15} color="#DFF5FF" />
                     <Text style={styles.newSessionButtonText}>
-                      {showSessionForm ? 'Cancelar' : 'Nueva sesión'}
+                      {showSessionForm ? 'Cancelar' : 'Vincular Unity'}
                     </Text>
                   </TouchableOpacity>
-                ) : activeRole === 'Auditor' ? (
-                  <View style={styles.auditorBadge}>
-                    <Ionicons name="document-text-outline" size={12} color="#5EEAD4" />
-                    <Text style={styles.auditorBadgeText}>Solo lectura · PDF</Text>
-                  </View>
                 ) : null}
               </View>
 
               {showSessionForm && roleConfig.canCreateSessions ? (
                 <View style={[styles.inlineFormBox, { marginBottom: 14 }]}>
-                  <Text style={styles.rbacTitle}>Registrar sesión rápida (Demo)</Text>
+                  <Text style={styles.rbacTitle}>Confirmar pre-sesión de Unity</Text>
+                  <Text style={styles.rbacSubtitle}>
+                    Escribe el código que muestra el visor. La sesión quedará asignada a tu cuenta de especialista.
+                  </Text>
                   <TextInput
                     style={styles.inlineInput}
-                    placeholder="ID o nombre del paciente (ej. p-042)"
+                    placeholder="Código de emparejamiento"
+                    placeholderTextColor="#94A3B8"
+                    value={pairingCode}
+                    onChangeText={(value) => setPairingCode(value.toUpperCase())}
+                    autoCapitalize="characters"
+                    autoCorrect={false}
+                    maxLength={8}
+                    editable={!confirmingPairing}
+                  />
+                  <TextInput
+                    style={styles.inlineInput}
+                    placeholder="ID del participante (seudónimo)"
                     placeholderTextColor="#94A3B8"
                     value={newSessionPatient}
                     onChangeText={setNewSessionPatient}
+                    autoCapitalize="none"
+                    editable={!confirmingPairing}
                   />
-                  <View style={{ flexDirection: 'row', gap: 6, marginVertical: 4 }}>
-                    {(['puzzle', 'memory', 'pigeons'] as const).map((sceneKey) => (
-                      <TouchableOpacity
-                        key={sceneKey}
-                        style={[
-                          styles.miniRoleChip,
-                          newSessionScene === sceneKey && styles.miniRoleChipActive,
-                        ]}
-                        onPress={() => setNewSessionScene(sceneKey)}
-                      >
-                        <Text style={styles.miniRoleChipText}>
-                          {sceneKey === 'puzzle' ? 'Biblioteca' : sceneKey === 'memory' ? 'Memoria' : 'Palomas'}
-                        </Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
+                  {pairingError ? <Text style={styles.reportErrorText}>{pairingError}</Text> : null}
                   <TouchableOpacity
-                    style={styles.inlineSubmitButton}
-                    onPress={handleCreateDemoSession}
+                    style={[styles.inlineSubmitButton, confirmingPairing && styles.pdfButtonDisabled]}
+                    onPress={handleConfirmPairingCode}
+                    disabled={confirmingPairing}
                     activeOpacity={0.85}
                   >
-                    <Text style={styles.inlineSubmitText}>Crear sesión y evaluar con ML</Text>
+                    {confirmingPairing ? (
+                      <ActivityIndicator size="small" color="#DFF5FF" />
+                    ) : (
+                      <Text style={styles.inlineSubmitText}>Confirmar y activar sesión</Text>
+                    )}
                   </TouchableOpacity>
                 </View>
               ) : null}
 
-
+              <Text style={styles.hierarchyTitle}>
+                Sesiones activas ({activeSessions.length})
+              </Text>
+              {activeSessions.length === 0 ? (
+                <Text style={styles.noMetricsText}>
+                  No hay sesiones en curso. Al confirmar un código, Unity comenzará a enviar eventos aquí.
+                </Text>
+              ) : (
+                activeSessions.map((session) => (
+                  <View key={session.session_id} style={styles.activeSessionCard}>
+                    <View style={styles.activeSessionHeader}>
+                      <Text style={styles.sessionCode}>EN CURSO · {session.session_id_short}</Text>
+                      <View style={styles.activeBadge}>
+                        <Text style={styles.activeBadgeText}>ACTIVA</Text>
+                      </View>
+                    </View>
+                    <Text style={styles.sessionSubText}>Participante: {session.participante_id}</Text>
+                    <Text style={styles.sessionSubText}>
+                      Eventos recibidos: {session.event_count ?? 0} · Rondas guardadas: {session.scenes.reduce(
+                        (total, scene) => total + scene.difficulties.reduce(
+                          (roundTotal, difficulty) => roundTotal + difficulty.rounds.length, 0,
+                        ), 0,
+                      )}
+                    </Text>
+                    <Text style={styles.sessionSubText}>
+                      Actualizada: {session.timestamp
+                        ? new Date(session.timestamp).toLocaleString('es-CL')
+                        : 'en espera de datos'}
+                    </Text>
+                  </View>
+                ))
+              )}
 
               {sessionsLoading && !refreshing ? (
 
@@ -1058,7 +951,7 @@ const allSessions = [...demoSessions, ...sessions];
 
                   <ActivityIndicator size="large" color="#38BDF8" />
 
-                  <Text style={styles.loadingText}>Consultando telemetría...</Text>
+                  <Text style={styles.loadingText}>Consultando sesiones en AWS...</Text>
 
                 </View>
 
@@ -1072,12 +965,12 @@ const allSessions = [...demoSessions, ...sessions];
 
                 </View>
 
-              ) : allSessions.length === 0 ? (
+              ) : savedSessions.length === 0 ? (
 
                 <View style={styles.emptyCard}>
 
-                  <Text style={styles.emptyTitle}>Sin sesiones guardadas en Firestore</Text>
-                  <Text style={styles.emptySubtitle}>Cuando existan sesiones en Firebase, aparecerán aquí.</Text>
+                  <Text style={styles.emptyTitle}>Sin sesiones finalizadas</Text>
+                  <Text style={styles.emptySubtitle}>Las sesiones aparecerán en este apartado después de finalizar en Unity.</Text>
 
                 </View>
 
@@ -1708,11 +1601,11 @@ const allSessions = [...demoSessions, ...sessions];
 
               <View style={styles.costCard}>
 
-                <Text style={styles.costTitle}>Costos de Firebase</Text>
+                <Text style={styles.costTitle}>Costos de AWS</Text>
 
                 <Text style={styles.costAmount}>Según uso</Text>
 
-                <Text style={styles.costDescription}>El costo real depende del plan y de las lecturas, almacenamiento y transferencia de Firestore.</Text>
+                <Text style={styles.costDescription}>El costo depende de las solicitudes a API Gateway, las Lambdas, DynamoDB y el almacenamiento.</Text>
 
               </View>
 
@@ -1849,6 +1742,10 @@ const styles = StyleSheet.create({
   infoTitle: { fontSize: 15, fontWeight: '800', color: '#DCE7F0', marginBottom: 8 },
   infoDetail: { fontSize: 12, color: '#D0E3F2', marginTop: 4, lineHeight: 18 },
   sessionCard: { position: 'relative', backgroundColor: 'rgba(19, 65, 108, 0.88)', padding: 18, borderRadius: 24, marginBottom: 15, borderWidth: 1, borderColor: 'rgba(190, 225, 255, 0.34)', overflow: 'hidden', shadowColor: '#00152F', shadowOffset: { width: 0, height: 7 }, shadowOpacity: 0.20, shadowRadius: 14, elevation: 4 },
+  activeSessionCard: { backgroundColor: 'rgba(6, 78, 82, 0.58)', padding: 15, borderRadius: 18, marginBottom: 10, borderWidth: 1, borderColor: 'rgba(94, 234, 212, 0.48)' },
+  activeSessionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  activeBadge: { backgroundColor: 'rgba(16, 185, 129, 0.22)', borderWidth: 1, borderColor: 'rgba(52, 211, 153, 0.5)', borderRadius: 10, paddingHorizontal: 8, paddingVertical: 4 },
+  activeBadgeText: { color: '#6EE7B7', fontWeight: '900', fontSize: 9, letterSpacing: 0.4 },
   sessionCardExpanded: { zIndex: 100, elevation: 20 },
   sessionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   sessionIdentity: { flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0, marginRight: 8 },

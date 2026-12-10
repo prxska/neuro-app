@@ -1,14 +1,6 @@
-import {
-  collection,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  type DocumentReference,
-} from 'firebase/firestore';
 import { useCallback, useEffect, useState } from 'react';
 
-import { firestore, missingFirebaseConfig } from '../services/firebase';
+import { dashboardApiFetch } from '../services/awsApi';
 import { buildSummaryItem } from '../services/remoteAi';
 import { readPrecomputedRound } from '../services/precomputedAi';
 import {
@@ -46,6 +38,8 @@ export interface SessionData extends DataRecord {
   duracion_seg: number;
   timestamp?: string;
   tag?: string;
+  status?: 'ACTIVE' | 'COMPLETED' | string;
+  event_count?: number;
   scenes: SessionScene[];
   cognitiveScore: CognitivePrediction | null;
   metricas: {
@@ -103,18 +97,9 @@ function dateFromValue(value: unknown): Date | null {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    const code = 'code' in error ? String(error.code) : '';
-    if (code.includes('permission-denied')) {
-      return 'Firestore denegó la lectura. Revisa las reglas de acceso.';
-    }
-    if (code.includes('unavailable') || code.includes('network-request-failed')) {
-      return 'No se pudo conectar con Firebase. Comprueba internet e inténtalo de nuevo.';
-    }
-    return error.message;
-  }
-
-  return 'Error al consultar Firestore.';
+  return error instanceof Error
+    ? error.message
+    : 'Error al consultar las sesiones en AWS.';
 }
 
 function metricsFromRound(round: DataRecord): DataRecord {
@@ -228,100 +213,24 @@ function scoreHierarchy(scenes: SessionScene[]): SessionScene[] {
   });
 }
 
-async function fetchSessionDetails(
-  sessionRef: DocumentReference,
-): Promise<SessionScene[]> {
-  const sceneSnapshots = await getDocs(collection(sessionRef, 'scenes'));
-
-  const scenes = await Promise.all(
-    sceneSnapshots.docs.map(async (sceneSnapshot) => {
-      const sceneData = sceneSnapshot.data();
-      const sceneId = stringValue(
-        sceneData.scenario_id ?? sceneData.scenarioId,
-        sceneSnapshot.id,
-      );
-      const sceneName = stringValue(
-        sceneData.scenario_name ?? sceneData.name,
-        SCENE_NAMES[sceneId] ?? sceneId,
-      );
-      const difficultySnapshots = await getDocs(
-        collection(sceneSnapshot.ref, 'difficulties'),
-      );
-
-      const difficulties = await Promise.all(
-        difficultySnapshots.docs.map(async (difficultySnapshot) => {
-          const difficultyData = difficultySnapshot.data();
-          const level =
-            difficultyData.difficulty ??
-            difficultyData.difficultyLevel ??
-            difficultySnapshot.id;
-          const difficultyId = stringValue(
-            difficultyData.id,
-            difficultySnapshot.id,
-          );
-          const difficultyLabel = stringValue(
-            difficultyData.difficulty_name ?? difficultyData.name,
-            `Nivel ${String(level)}`,
-          );
-          const roundSnapshots = await getDocs(
-            collection(difficultySnapshot.ref, 'rounds'),
-          );
-          const rounds = roundSnapshots.docs.map((roundSnapshot) =>
-            normalizeRound(
-              roundSnapshot.data(),
-              roundSnapshot.id,
-              sceneId,
-              level,
-            ),
-          );
-
-          return {
-            ...createDifficulty(difficultyId, difficultyLabel, level),
-            ...difficultyData,
-            id: difficultyId,
-            label: difficultyLabel,
-            rounds,
-            cognitiveScore: null,
-          };
-        }),
-      );
-
-      return {
-        ...emptyScene(sceneId, sceneName),
-        ...sceneData,
-        id: sceneId,
-        scenario_id: sceneId,
-        name: sceneName,
-        difficulties,
-      };
-    }),
-  );
-
-  const scenesById = new Map<string, SessionScene>(
-    scenes.map((scene) => [scene.id, scene]),
-  );
-  const legacyRoundsSnapshot = await getDocs(collection(sessionRef, 'rounds'));
-
-  for (const roundSnapshot of legacyRoundsSnapshot.docs) {
-    const rawRound = roundSnapshot.data();
-    const metrics = metricsFromRound(rawRound);
+function scenesFromRounds(rawRounds: unknown): SessionScene[] {
+  const scenesById = new Map<string, SessionScene>();
+  const rounds = Array.isArray(rawRounds) ? rawRounds : [];
+  rounds.forEach((value, index) => {
+    const rawRound = asRecord(value);
     const sceneId = stringValue(
-      metrics.scenarioId ?? metrics.scenario_id ?? rawRound.scenarioId ?? rawRound.scenario_id,
+      rawRound.scenarioId ?? rawRound.scenario_id,
       'other',
     );
     const difficultyValue =
-      metrics.difficultyLevel ?? metrics.difficulty ?? rawRound.difficulty ?? 0;
+      rawRound.difficultyLevel ?? rawRound.difficulty ?? 0;
     const difficultyId = String(difficultyValue);
-    let scene: SessionScene | undefined = scenesById.get(sceneId);
-
+    let scene = scenesById.get(sceneId);
     if (!scene) {
       scene = emptyScene(sceneId, SCENE_NAMES[sceneId] ?? sceneId);
       scenesById.set(sceneId, scene);
     }
-
-    let difficulty: SessionDifficulty | undefined = scene.difficulties.find(
-      (item) => item.id === difficultyId,
-    );
+    let difficulty = scene.difficulties.find((item) => item.id === difficultyId);
     if (!difficulty) {
       difficulty = createDifficulty(
         difficultyId,
@@ -330,11 +239,15 @@ async function fetchSessionDetails(
       );
       scene.difficulties.push(difficulty);
     }
-
     difficulty.rounds.push(
-      normalizeRound(rawRound, roundSnapshot.id, sceneId, difficultyValue),
+      normalizeRound(
+        rawRound,
+        stringValue(rawRound.roundId, `round-${index}`),
+        sceneId,
+        difficultyValue,
+      ),
     );
-  }
+  });
 
   const orderedScenes = Array.from(scenesById.values()).sort((left, right) => {
     const leftRank = SCENE_ORDER.indexOf(left.id);
@@ -343,7 +256,6 @@ async function fetchSessionDetails(
     if (rightRank < 0) return -1;
     return leftRank - rightRank;
   });
-
   for (const scene of orderedScenes) {
     scene.difficulties.sort((left, right) => {
       const leftLevel = numberValue(left.difficulty ?? left.id);
@@ -353,88 +265,75 @@ async function fetchSessionDetails(
       return leftLevel - rightLevel;
     });
   }
-
   return scoreHierarchy(orderedScenes);
 }
 
 async function loadSessions(): Promise<SessionData[]> {
-  if (!firestore) {
-    throw new Error(
-      `Falta configuración de Firebase: ${missingFirebaseConfig.join(', ')}`,
-    );
+  const response = await dashboardApiFetch('/sessions');
+  const payload = (await response.json()) as {
+    items?: DataRecord[];
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(payload.error ?? 'No se pudieron consultar las sesiones en AWS.');
   }
+  const rawSessions = Array.isArray(payload.items) ? payload.items : [];
 
-  const snapshot = await getDocs(
-    query(collection(firestore, 'sessions'), orderBy('updated_at', 'desc'), limit(50)),
-  );
+  return rawSessions.map((data) => {
+    const sessionId = stringValue(data.sessionId, 'sesion-sin-id');
+    const status = stringValue(data.status, 'ACTIVE');
+    const scenes = scenesFromRounds(data.rounds);
+    const cognitiveScore = predictCognitivePerformance(scenes);
+    const rounds = scenes.flatMap((scene) =>
+      scene.difficulties.flatMap((difficulty) => difficulty.rounds),
+    );
+    const activeTimeMs = rounds.reduce((total, round) => {
+      const metrics = asRecord(round.metrics);
+      return total + (numberValue(round.activeTimeMs ?? metrics.activeTimeMs) ?? 0);
+    }, 0);
+    const sessionDate = status === 'ACTIVE'
+      ? dateFromValue(data.lastActivityAt) ?? dateFromValue(data.startedAt)
+      : dateFromValue(data.endedAt) ?? dateFromValue(data.lastActivityAt) ??
+        dateFromValue(data.startedAt);
+    const existingMetrics = asRecord(data.metricas ?? data.metrics);
+    const sceneSummaries = scenes.flatMap((scene) =>
+      scene.difficulties.flatMap((difficulty) =>
+        difficulty.rounds.map((round) => ({
+          ...round,
+          escena: scene.id,
+          resumen_ia:
+            round.resumen_ia ??
+            asRecord(round.metrics).resumen_ia ??
+            asRecord(round.metrics).aiSummary,
+        })),
+      ),
+    );
+    const score = cognitiveScore?.estimatedScore0to100;
+    const difficultyLabels = scenes.flatMap((scene) =>
+      scene.difficulties.map((difficulty) => difficulty.label),
+    );
 
-  return Promise.all(
-    snapshot.docs.map(async (sessionSnapshot) => {
-      const data = sessionSnapshot.data();
-      const scenes = await fetchSessionDetails(sessionSnapshot.ref);
-      const cognitiveScore = predictCognitivePerformance(scenes);
-      const rounds = scenes.flatMap((scene) =>
-        scene.difficulties.flatMap((difficulty) => difficulty.rounds),
-      );
-      const activeTimeMs = rounds.reduce((total, round) => {
-        const metrics = asRecord(round.metrics);
-        return total + (numberValue(round.activeTimeMs ?? metrics.activeTimeMs) ?? 0);
-      }, 0);
-      const sessionDate =
-        dateFromValue(data.session_started_at) ?? dateFromValue(data.updated_at);
-      const experience = scenes.map((scene) => scene.name);
-      const difficultyLabels = scenes.flatMap((scene) =>
-        scene.difficulties.map((difficulty) => difficulty.label),
-      );
-      const existingMetrics = asRecord(data.metricas ?? data.metrics);
-      const sceneSummaries = scenes.flatMap((scene) =>
-        scene.difficulties.flatMap((difficulty) =>
-          difficulty.rounds.map((round) => ({
-            ...round,
-            escena: scene.id,
-            resumen_ia:
-              round.resumen_ia ??
-              asRecord(round.metrics).resumen_ia ??
-              asRecord(round.metrics).aiSummary,
-          })),
-        ),
-      );
-      const score = cognitiveScore?.estimatedScore0to100;
-
-      return {
-        ...data,
-        session_id: sessionSnapshot.id,
-        session_id_short: stringValue(
-          data.session_id_short ??
-            data.short_id ??
-            data.shortId ??
-            data.id_corto,
-          sessionSnapshot.id.slice(0, 8),
-        ),
-        participante_id: stringValue(
-          data.participantId ?? data.participant_id,
-          'Sin participante',
-        ),
-        experiencia: experience.join(', ') || 'Sesión VR',
-        scene_config_id: stringValue(
-          data.scene_config_id,
-          [...new Set(difficultyLabels)].join(', ') || 'Evaluación',
-        ),
-        duracion_seg:
-          numberValue(data.duracion_seg ?? data.duration_seconds) ??
-          Math.round(activeTimeMs / 1000),
-        timestamp: sessionDate?.toISOString(),
-        tag: typeof data.tag === 'string' ? data.tag : undefined,
-        scenes,
-        cognitiveScore,
-        metricas: {
-          ...existingMetrics,
-          score,
-          detalle_escenas: sceneSummaries,
-        },
-      };
-    }),
-  );
+    return {
+      ...data,
+      session_id: sessionId,
+      session_id_short: sessionId.slice(0, 8),
+      participante_id: stringValue(data.participantId, 'Sin participante'),
+      experiencia: scenes.map((scene) => scene.name).join(', ') || 'Sesión VR',
+      scene_config_id: [...new Set(difficultyLabels)].join(', ') || 'Evaluación',
+      duracion_seg:
+        numberValue(data.durationSeconds) ?? Math.round(activeTimeMs / 1000),
+      timestamp: sessionDate?.toISOString(),
+      status,
+      event_count: numberValue(data.eventCount) ?? 0,
+      scenes,
+      cognitiveScore,
+      metricas: {
+        ...existingMetrics,
+        score,
+        detalle_escenas: sceneSummaries,
+      },
+    };
+  });
 }
 
 export function useSessions() {
@@ -457,19 +356,32 @@ export function useSessions() {
 
   useEffect(() => {
     let active = true;
-    loadSessions()
-      .then((data) => {
-        if (active) setSessions(data);
-      })
-      .catch((err: unknown) => {
-        if (active) setError(errorMessage(err));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    let inFlight = false;
+    const refresh = () => {
+      if (inFlight) return;
+      inFlight = true;
+      loadSessions()
+        .then((data) => {
+          if (active) {
+            setSessions(data);
+            setError(null);
+          }
+        })
+        .catch((err: unknown) => {
+          if (active) setError(errorMessage(err));
+        })
+        .finally(() => {
+          inFlight = false;
+          if (active) setLoading(false);
+        });
+    };
+
+    refresh();
+    const poll = setInterval(refresh, 5000);
 
     return () => {
       active = false;
+      clearInterval(poll);
     };
   }, []);
 
