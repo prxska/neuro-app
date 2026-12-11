@@ -124,6 +124,8 @@ namespace NeuroFlexVR
 
         private void RefreshRows()
         {
+            bool paired = AwsSessionBridge.Instance != null && AwsSessionBridge.Instance.IsSessionActive;
+            createProfileButton.interactable = !paired;
             int pages = Math.Max(1, (profiles.Count + profileRows.Length - 1) / profileRows.Length);
             page = Mathf.Clamp(page, 0, pages - 1);
             pageText.text = (page + 1) + " / " + pages;
@@ -135,6 +137,7 @@ namespace NeuroFlexVR
                 profileRows[i].gameObject.SetActive(index < profiles.Count);
                 if (index >= profiles.Count) continue;
                 var profile = profiles[index];
+                profileRows[i].interactable = !paired || profile.id == PatientSession.ActiveProfile?.id;
                 profileRows[i].GetComponentInChildren<TMP_Text>(true).text = profile.alias + (profile.age > 0 ? " - " + profile.age + " años" : " - Edad sin registrar");
                 foreach (var border in profileRows[i].GetComponentsInChildren<PigeonDifficultyHighlight>(true))
                     border.enabled = PatientSession.ActiveProfile?.id == profile.id;
@@ -182,7 +185,9 @@ namespace NeuroFlexVR
             activeProfileText.text = profile == null ? "Sesión anónima" : "Perfil local: " + profile.alias + (profile.age > 0 ? " - " + profile.age + " años" : " - Edad sin registrar");
             frontProfileText.text = profile == null
                 ? "Sesión anónima activa. Elige una escena para comenzar."
-                : "Perfil: " + profile.alias + " · Elige una escena. Puedes cambiar de perfil detrás de ti.";
+                : AwsSessionBridge.Instance != null && AwsSessionBridge.Instance.IsSessionActive
+                    ? $"Perfil: {profile.alias} · Dificultades superadas: {NeuroFlexSessionProgress.CompletedCount}/9"
+                    : "Perfil: " + profile.alias + " · Elige una escena. Puedes cambiar de perfil detrás de ti.";
             string[] scenarios = { "pigeons", "memory", "puzzle" };
             for (int i = 0; i < sceneButtons.Length; i++)
                 sceneButtons[i].interactable = i < scenarios.Length &&

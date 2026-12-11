@@ -26,8 +26,10 @@ namespace NeuroFlexVR
             {
                 string buttonName = name == "RecepcionMenuCanvas" ? "GestionarPerfiles" :
                     name == "MemoriaMenuCanvas" ? "Iniciar" :
-                    name == "ResultadosMemoriaCanvas" ? "VolverAlInicio" : "VolverARecepcion";
+                    name == "ResultadosMemoriaCanvas" ? "SiguienteNivel" : "VolverARecepcion";
                 primaryButton = SceneMenuReferences.Find<Button>(this, buttonName, this);
+                if (primaryButton == null && name == "ResultadosMemoriaCanvas")
+                    primaryButton = SceneMenuReferences.Find<Button>(this, "VolverAlInicio", this);
             }
             if (optionButtons == null || optionButtons.Length == 0)
             {

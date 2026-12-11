@@ -12,7 +12,7 @@ namespace NeuroFlexVR
 {
     /// <summary>
     /// Controla los tres cierres de sesión:
-    ///  - Terminar sesión desde Unity (requiere las 3 dificultades de la actividad).
+    ///  - Finalizar sesión desde Unity (requiere las 9 combinaciones).
     ///  - Rendirse desde Unity (confirmación + motivo + progreso parcial).
     ///  - Cierre desde el dashboard (lo detecta al reconectar).
     /// Nunca borra el token ni muestra «Sesión guardada» antes de que AWS confirme.
@@ -29,8 +29,8 @@ namespace NeuroFlexVR
         private Text titleText;
         private Text messageText;
         private readonly List<Button> actionButtons = new List<Button>();
-        private readonly List<string> activityButtonNames = new List<string>();
-        private readonly List<GameObject> activityButtons = new List<GameObject>();
+        private Button finishButton;
+        private Button surrenderButton;
         private PanelState state = PanelState.Hidden;
 
         private string pendingReason = "surrendered";
@@ -88,6 +88,7 @@ namespace NeuroFlexVR
 
         public void RequestCompleteFromUnity()
         {
+            if (state == PanelState.Saving || state == PanelState.Saved) return;
             if (!IsSessionActive())
             {
                 ShowMessage("Sesión no activa",
@@ -96,14 +97,10 @@ namespace NeuroFlexVR
                 return;
             }
 
-            string activity = CurrentActivity();
-            if (string.IsNullOrEmpty(activity) ||
-                !NeuroFlexSessionProgress.IsActivityComplete(activity))
+            if (!CanComplete())
             {
-                int completed = string.IsNullOrEmpty(activity)
-                    ? 0 : NeuroFlexSessionProgress.CompletedDifficultyCount(activity);
                 ShowMessage("Aún no puedes terminar",
-                    $"Completa las tres dificultades de esta actividad ({completed}/3). " +
+                    $"Completa las tres dificultades de cada actividad ({NeuroFlexSessionProgress.CompletedCount}/9). " +
                     "Puedes volver al selector y retomarla cuando quieras.",
                     new[] { "Entendido" }, new Action[] { HidePanel });
                 return;
@@ -114,6 +111,7 @@ namespace NeuroFlexVR
 
         public void RequestSurrenderFromUnity()
         {
+            if (state == PanelState.Saving || state == PanelState.Saved) return;
             if (!IsSessionActive())
             {
                 // Fuera de una sesión activa el gesto solo vuelve a recepción.
@@ -132,6 +130,7 @@ namespace NeuroFlexVR
 
         public void CancelClose()
         {
+            if (state == PanelState.Error && pendingReason == "dashboard") return;
             AwsTelemetryUploader.CancelPendingFinalization();
             AwsTelemetryUploader.SuspendCapture(false);
             state = PanelState.Hidden;
@@ -200,8 +199,8 @@ namespace NeuroFlexVR
                     "No se pudo confirmar el cierre",
                     detail + "\n\nTus datos siguen guardados en el visor. " +
                     "Puedes reintentar sin duplicar métricas.",
-                    new[] { "Reintentar", "Cancelar" },
-                    new Action[] { RetryClose, CancelClose });
+                    reason == "dashboard" ? new[] { "Reintentar" } : new[] { "Reintentar", "Cancelar" },
+                    reason == "dashboard" ? new Action[] { RetryClose } : new Action[] { RetryClose, CancelClose });
             }
         }
 
@@ -286,8 +285,7 @@ namespace NeuroFlexVR
                         ? "No se pudo contactar a AWS."
                         : resultMessage) +
                     "\nLas métricas se conservan en el visor para el próximo reintento.",
-                    new[] { "Reintentar", "Cancelar" },
-                    new Action[] { RetryClose, CancelClose });
+                    new[] { "Reintentar" }, new Action[] { RetryClose });
             }
         }
 
@@ -374,7 +372,7 @@ namespace NeuroFlexVR
                 new Vector2(0, 95), new Vector2(740, 170), FontStyle.Normal);
             for (int i = 0; i < 5; i++)
                 actionButtons.Add(CreateButton(canvasObject.transform, "Action" + i,
-                    new Vector2(0, -90 - i * 64)));
+                    new Vector2(0, -22 - i * 60)));
 
             canvasObject.SetActive(false);
         }
@@ -384,8 +382,7 @@ namespace NeuroFlexVR
             if (EventSystem.current != null) return;
             var eventSystemObject = new GameObject("SessionCloseEventSystem");
             eventSystemObject.AddComponent<EventSystem>();
-            eventSystemObject.AddComponent<StandaloneInputModule>();
-            DontDestroyOnLoad(eventSystemObject);
+            eventSystemObject.AddComponent<XRUIInputModule>();
         }
 
         private static Text CreateText(Transform parent, string name, int size,
@@ -428,8 +425,8 @@ namespace NeuroFlexVR
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
-            activityButtonNames.Clear();
-            activityButtons.Clear();
+            finishButton = null;
+            surrenderButton = null;
             HidePanel();
             state = PanelState.Hidden;
             AwsTelemetryUploader.SuspendCapture(false);
@@ -444,6 +441,13 @@ namespace NeuroFlexVR
 
         private void AddActivityButtons()
         {
+            if (SceneManager.GetActiveScene().name == NeuroFlexSceneNavigation.ReceptionScene && CanComplete())
+            {
+                ShowMessage("9/9 dificultades superadas", "Completaste Puzzle, Memoria y Palomas.",
+                    new[] { "Finalizar sesión", "Seguir jugando", "Rendirse" },
+                    new Action[] { RequestCompleteFromUnity, HidePanel, RequestSurrenderFromUnity });
+                return;
+            }
             string activity = CurrentActivity();
             if (string.IsNullOrEmpty(activity)) return;
 
@@ -451,12 +455,10 @@ namespace NeuroFlexVR
             {
                 GameObject canvasObject = FindInScene("ResultadosMemoriaCanvas");
                 Button template = FindButton(canvasObject, "SiguienteNivel");
-                CreateActivityButton(template, "TerminarSesionMemoria", "Terminar sesión",
-                    new Vector2(-75f, -140f), new Vector2(90f, 26f),
-                    () => RequestCompleteFromUnity(), "memory", 14f);
-                CreateActivityButton(template, "RendirseMemoria", "Rendirse",
-                    new Vector2(75f, -140f), new Vector2(90f, 26f),
-                    () => RequestSurrenderFromUnity(), "memory", 14f);
+                finishButton = CreateActivityButton(template, "FinalizarSesionMemoria", "Finalizar sesión",
+                    new Vector2(-75f, -140f), new Vector2(100f, 26f), RequestCompleteFromUnity, 14f);
+                surrenderButton = CreateActivityButton(template, "RendirseMemoria", "Rendirse",
+                    new Vector2(75f, -140f), new Vector2(90f, 26f), RequestSurrenderFromUnity, 14f);
             }
             else if (activity == "pigeons")
             {
@@ -473,12 +475,10 @@ namespace NeuroFlexVR
                         if (blurRect != null) blurRect.sizeDelta = new Vector2(110f, 190f);
                     }
                 }
-                CreateActivityButton(template, "TerminarSesionPalomas", "Terminar sesión",
-                    new Vector2(0f, -66f), new Vector2(96f, 13f),
-                    () => RequestCompleteFromUnity(), "pigeons", 12f);
-                CreateActivityButton(template, "RendirsePalomas", "Rendirse",
-                    new Vector2(0f, -82f), new Vector2(96f, 13f),
-                    () => RequestSurrenderFromUnity(), "pigeons", 12f);
+                finishButton = CreateActivityButton(template, "FinalizarSesionPalomas", "Finalizar sesión",
+                    new Vector2(0f, -66f), new Vector2(96f, 13f), RequestCompleteFromUnity, 12f);
+                surrenderButton = CreateActivityButton(template, "RendirsePalomas", "Rendirse",
+                    new Vector2(0f, -82f), new Vector2(96f, 13f), RequestSurrenderFromUnity, 12f);
             }
             else if (activity == "puzzle")
             {
@@ -495,12 +495,10 @@ namespace NeuroFlexVR
                     }
                     else existing.text = "Volver al selector";
                 }
-                CreateActivityButton(template, "TerminarSesionPuzzle", "Terminar sesión",
-                    new Vector2(0f, -180f), new Vector2(260f, 60f),
-                    () => RequestCompleteFromUnity(), "puzzle", 24f);
-                CreateActivityButton(template, "RendirsePuzzle", "Rendirse",
-                    new Vector2(0f, -270f), new Vector2(260f, 60f),
-                    () => RequestSurrenderFromUnity(), "puzzle", 24f);
+                finishButton = CreateActivityButton(template, "FinalizarSesionPuzzle", "Finalizar sesión",
+                    new Vector2(0f, -180f), new Vector2(260f, 60f), RequestCompleteFromUnity, 24f);
+                surrenderButton = CreateActivityButton(template, "RendirsePuzzle", "Rendirse",
+                    new Vector2(0f, -270f), new Vector2(260f, 60f), RequestSurrenderFromUnity, 24f);
             }
 
             RefreshActivityButtons();
@@ -513,10 +511,10 @@ namespace NeuroFlexVR
             if (rect != null) rect.sizeDelta = size;
         }
 
-        private void CreateActivityButton(Button template, string name, string label,
-            Vector2 position, Vector2 size, Action action, string activity, float maxFontSize)
+        private static Button CreateActivityButton(Button template, string name, string label,
+            Vector2 position, Vector2 size, UnityEngine.Events.UnityAction action, float maxFontSize)
         {
-            if (template == null) return;
+            if (template == null) return null;
             Transform parent = template.transform.parent;
             Transform existing = parent.Find(name);
             GameObject clone;
@@ -528,7 +526,6 @@ namespace NeuroFlexVR
             {
                 clone = Instantiate(template.gameObject, parent);
                 clone.name = name;
-                clone.SetActive(true);
                 var cloneRect = clone.GetComponent<RectTransform>();
                 if (cloneRect != null)
                 {
@@ -538,16 +535,16 @@ namespace NeuroFlexVR
                     cloneRect.anchoredPosition = position;
                     cloneRect.sizeDelta = size;
                 }
-                var button = clone.GetComponent<Button>();
-                if (button != null)
-                {
-                    button.onClick = new Button.ButtonClickedEvent();
-                    button.onClick.AddListener(() => action());
-                }
-                SetButtonLabel(clone, label, maxFontSize);
             }
-            activityButtonNames.Add(activity);
-            activityButtons.Add(clone);
+            // Puzzle tiene un IPointerDownHandler independiente de Button.onClick.
+            // Palomas inicializa «Siguiente» deshabilitado antes de la primera ronda.
+            var loader = clone.GetComponent<ImageSceneLoaderVR>();
+            if (loader != null) loader.enabled = false;
+            var button = clone.GetComponent<Button>();
+            button.interactable = true;
+            ThemedSceneMenu.ReplaceAction(button, action);
+            SetButtonLabel(clone, label, maxFontSize);
+            return button;
         }
 
         private static void SetButtonLabel(GameObject button, string label, float maxFontSize)
@@ -604,25 +601,13 @@ namespace NeuroFlexVR
 
         private void RefreshActivityButtons()
         {
-            if (activityButtons.Count == 0) return;
-            bool active = IsSessionActive();
-            for (int i = 0; i < activityButtons.Count; i++)
-            {
-                if (activityButtons[i] == null) continue;
-                bool isCompleteButton = activityButtons[i].name.StartsWith("TerminarSesion", StringComparison.Ordinal);
-                bool show;
-                if (isCompleteButton)
-                {
-                    string activity = activityButtonNames[i];
-                    show = active && NeuroFlexSessionProgress.IsActivityComplete(activity);
-                }
-                else
-                {
-                    show = active;
-                }
-                activityButtons[i].SetActive(show);
-            }
+            if (finishButton != null) finishButton.gameObject.SetActive(CanComplete());
+            if (surrenderButton != null) surrenderButton.gameObject.SetActive(IsSessionActive());
         }
+
+        internal static bool CanComplete() => IsSessionActive() &&
+            NeuroFlexSessionProgress.SessionId == AwsSessionBridge.Instance.CurrentSessionId &&
+            NeuroFlexSessionProgress.AreAllScenesComplete();
 
         private static bool IsSessionActive()
         {

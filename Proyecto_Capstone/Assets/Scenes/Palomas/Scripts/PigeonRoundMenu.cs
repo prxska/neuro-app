@@ -34,7 +34,7 @@ namespace NeuroFlexVR
             if (initialized) return true;
             controller = owner;
             RecoverSceneReferences();
-            if (difficultyMenu == null || startButton == null ||
+            if (difficultyMenu == null || startButton == null || continueButton == null ||
                 difficultyButtons == null || difficultyButtons.Length != 3 ||
                 System.Array.Exists(difficultyButtons, button => button == null))
             {
@@ -50,9 +50,7 @@ namespace NeuroFlexVR
                 difficultyButtons[i].onClick.AddListener(() => SelectDifficulty(level));
             }
             ThemedSceneMenu.ReplaceAction(startButton, () => { if (PatientSession.IsDifficultyUnlocked("pigeons", controller.difficultyLevel)) controller.StartRound(); });
-            if (continueButton != null)
-                ThemedSceneMenu.ReplaceAction(continueButton, NextRound);
-            if (continueButton != null) continueButton.GetComponentInChildren<TMP_Text>(true).text = "Siguiente";
+            ThemedSceneMenu.ReplaceAction(continueButton, NextRound);
             AddProfileNavigation();
             initialized = true;
             ShowPhase(true);
@@ -73,19 +71,31 @@ namespace NeuroFlexVR
                 }
             ThemedSceneMenu.Bind(retrySave, () => PatientSession.RetryPending());
             PatientSession.SaveStateChanged += RefreshSaveStatus;
+            NeuroFlexSessionProgress.Changed += RefreshContinue;
             RefreshSaveStatus();
+            RefreshContinue();
         }
 
         private void RefreshSaveStatus()
         {
             if (saveStatus != null) saveStatus.text = PatientSession.LastSaveMessage;
             if (retrySave != null) retrySave.gameObject.SetActive(false);
-            if (continueButton != null) continueButton.interactable = controller.LastRoundRecord != null &&
-                controller.LastRoundRecord.status == "completed" && controller.LastRoundRecord.difficultyLevel < 3 &&
-                PatientSession.IsDifficultyUnlocked("pigeons", controller.LastRoundRecord.difficultyLevel + 1);
         }
 
-        private void OnDestroy() { PatientSession.SaveStateChanged -= RefreshSaveStatus; }
+        private void RefreshContinue()
+        {
+            var record = controller.LastRoundRecord;
+            bool retry = record != null && !record.Won;
+            continueButton.GetComponentInChildren<TMP_Text>(true).text = retry ? "Reintentar" : "Siguiente";
+            continueButton.interactable = record != null && !controller.IsRoundActive &&
+                PatientSession.IsDifficultyUnlocked("pigeons", record.difficultyLevel + (retry ? 0 : 1));
+        }
+
+        private void OnDestroy()
+        {
+            PatientSession.SaveStateChanged -= RefreshSaveStatus;
+            NeuroFlexSessionProgress.Changed -= RefreshContinue;
+        }
 
         private void RecoverSceneReferences()
         {
@@ -117,7 +127,7 @@ namespace NeuroFlexVR
             }
             if (continueButton == null && controller.resultPanel != null)
                 foreach (Button button in controller.resultPanel.GetComponentsInChildren<Button>(true))
-                    if (button.name == "VolverAlInicioButton" || button.name == "Continuar")
+                    if (button.name == "SiguienteNivel" || button.name == "VolverAlInicioButton" || button.name == "Continuar")
                     {
                         continueButton = button;
                         break;
@@ -153,15 +163,17 @@ namespace NeuroFlexVR
         private void NextRound()
         {
             var record = controller.LastRoundRecord;
-            if (record == null || record.status != "completed" || record.difficultyLevel >= 3) return;
-            int next = record.difficultyLevel + 1;
+            if (record == null || controller.IsRoundActive || controller.poolSpawner == null) return;
+            int next = record.difficultyLevel + (record.Won ? 1 : 0);
             if (!PatientSession.IsDifficultyUnlocked("pigeons", next)) return;
             SelectDifficulty(next);
+            if (controller.poolSpawner.SelectedDifficulty != next || controller.difficultyLevel != next) return;
             controller.StartRound();
         }
 
-        private void RefreshSelection()
+        internal void RefreshSelection()
         {
+            if (!initialized) return;
             PigeonPoolSpawner spawner = controller.poolSpawner;
             int selected = spawner != null
                 ? (spawner.SelectedDifficulty > 0 ? spawner.SelectedDifficulty : spawner.initialDifficulty)
@@ -185,6 +197,7 @@ namespace NeuroFlexVR
                     parent.gameObject.SetActive(true);
             difficultyMenu.SetActive(ready);
             if (ready) RefreshSelection();
+            RefreshContinue();
         }
     }
 }

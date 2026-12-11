@@ -23,6 +23,7 @@ namespace NeuroFlexVR
 
         private static AwsTelemetryUploader instance;
         private readonly List<string> queue = new List<string>();
+        private readonly Dictionary<string, string> sessionsByPath = new Dictionary<string, string>();
         private bool sending;
         private bool reporting;
         private bool captureSuspended;
@@ -33,7 +34,9 @@ namespace NeuroFlexVR
         private string requestedNote;
         private string observedSessionId;
         private float nextQueueAttempt;
+        private float nextLocalAttempt;
         private float nextStatusReport;
+        private int lastReportedPending;
 
         public static event Action<string, bool, string> UploadCompleted;
         public static event Action<bool, string> FinalizationCompleted;
@@ -41,7 +44,8 @@ namespace NeuroFlexVR
 
         public static AwsTelemetryUploader Instance => instance;
         public static bool IsSessionFinalizing => instance != null && instance.finalizing;
-        public static bool HasPendingForCurrentSession => instance != null && instance.MatchingCount() > 0;
+        public static bool HasPendingForCurrentSession => PatientSession.HasPendingResults ||
+            (instance != null && instance.MatchingCount() > 0);
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void CreateInstance()
@@ -95,7 +99,13 @@ namespace NeuroFlexVR
         public static void RequestSessionFinalization(string reason, string note)
         {
             if (instance == null) return;
-            instance.requestedReason = string.IsNullOrWhiteSpace(reason) ? "completed" : reason;
+            if (reason != "surrendered" && reason != "dashboard" &&
+                (reason != "completed" || !SessionCloseController.CanComplete()))
+            {
+                FinalizationCompleted?.Invoke(false, "Faltan dificultades por completar.");
+                return;
+            }
+            instance.requestedReason = reason;
             instance.requestedNote = note;
             instance.finalizationRequested = true;
             instance.ProcessQueue();
@@ -143,15 +153,23 @@ namespace NeuroFlexVR
                 requestedReason = "completed";
                 requestedNote = null;
                 nextQueueAttempt = 0f;
+                nextLocalAttempt = 0f;
                 nextStatusReport = 0f;
+                lastReportedPending = 0;
+            }
+
+            if (Time.unscaledTime >= nextLocalAttempt)
+            {
+                nextLocalAttempt = Time.unscaledTime + 5f;
+                if (PatientSession.HasPendingResults) PatientSession.RetryPending();
             }
 
             if (!sending && !finalizing && Time.unscaledTime >= nextQueueAttempt)
                 ProcessQueue();
 
-            if (!reporting && Time.unscaledTime >= nextStatusReport)
+            if (!reporting && !finalizing && Time.unscaledTime >= nextStatusReport)
             {
-                nextStatusReport = Time.unscaledTime + 15f;
+                nextStatusReport = Time.unscaledTime + 5f;
                 StartCoroutine(ReportMetricsStatusRoutine());
             }
         }
@@ -163,19 +181,25 @@ namespace NeuroFlexVR
             if (bridge == null || !bridge.IsSessionActive ||
                 result.sessionId != bridge.CurrentSessionId)
                 return;
-            try
+            // Si falla la escritura, PatientSession conserva el respaldo local para reintentar.
+            WritePending(result.id, result.sessionId, BuildPayload(result));
+        }
+
+        private void WritePending(string id, string sessionId, string body)
+        {
+            Directory.CreateDirectory(QueueDirectory);
+            string path = Path.Combine(QueueDirectory, id + ".json");
+            if (!File.Exists(path))
             {
-                Directory.CreateDirectory(QueueDirectory);
-                string path = Path.Combine(QueueDirectory, result.id + ".json");
-                if (!File.Exists(path))
-                    File.WriteAllText(path, BuildPayload(result), new UTF8Encoding(false));
-                if (!queue.Contains(path)) queue.Add(path);
-                ProcessQueue();
+                string temporary = path + ".tmp";
+                File.WriteAllText(temporary, body, new UTF8Encoding(false));
+                File.Move(temporary, path);
             }
-            catch (Exception exception)
-            {
-                Debug.LogError("[NeuroFlex AWS] No se pudo preparar la métrica para AWS: " + exception.Message);
-            }
+            else if (TryReadSessionId(path) != sessionId)
+                throw new IOException("El pendiente existente no pertenece a la sesión actual.");
+            sessionsByPath[path] = sessionId;
+            if (!queue.Contains(path)) queue.Add(path);
+            ProcessQueue();
         }
 
         private void EnqueueGameEvent(string eventType, string scenarioId, JObject data)
@@ -199,11 +223,7 @@ namespace NeuroFlexVR
             };
             try
             {
-                Directory.CreateDirectory(QueueDirectory);
-                string path = Path.Combine(QueueDirectory, eventId + ".json");
-                File.WriteAllText(path, payload.ToString(Formatting.None), new UTF8Encoding(false));
-                queue.Add(path);
-                ProcessQueue();
+                WritePending(eventId, bridge.CurrentSessionId, payload.ToString(Formatting.None));
             }
             catch (Exception exception)
             {
@@ -238,8 +258,10 @@ namespace NeuroFlexVR
             {
                 // No hay pendientes de esta sesión. Los archivos de sesiones
                 // anteriores se conservan en disco y no bloquean el cierre.
-                nextQueueAttempt = Time.unscaledTime + (finalizationRequested ? 0f : 1f);
-                if (finalizationRequested) StartCoroutine(FinalizeAfterQueueRoutine());
+                if (finalizationRequested && !PatientSession.HasPendingResults)
+                    StartCoroutine(FinalizeAfterQueueRoutine());
+                else if (lastReportedPending > 0 && !PatientSession.HasPendingResults)
+                    nextStatusReport = 0f;
                 return;
             }
 
@@ -256,13 +278,15 @@ namespace NeuroFlexVR
         {
             var bridge = AwsSessionBridge.Instance;
             if (bridge == null) return -1;
+            int firstEvent = -1;
             for (int i = 0; i < queue.Count; i++)
             {
-                string sessionId = TryReadSessionId(queue[i]);
-                if (sessionId == null) continue;
-                if (sessionId == bridge.CurrentSessionId) return i;
+                if (TryReadSessionId(queue[i]) != bridge.CurrentSessionId) continue;
+                // No dejar una ronda detrás de todos los clics individuales de la partida.
+                if (!Path.GetFileName(queue[i]).StartsWith("e-", StringComparison.Ordinal)) return i;
+                if (firstEvent < 0) firstEvent = i;
             }
-            return -1;
+            return firstEvent;
         }
 
         private int MatchingCount()
@@ -275,16 +299,21 @@ namespace NeuroFlexVR
             return count;
         }
 
-        private static string TryReadSessionId(string path)
+        private static string ReadSessionId(JObject payload) =>
+            (string)payload["sessionId"] ?? (string)payload["rounds"]?[0]?["sessionId"];
+
+        private string TryReadSessionId(string path)
         {
+            if (sessionsByPath.TryGetValue(path, out string id)) return id;
             try
             {
                 if (!File.Exists(path)) return null;
-                return (string)JObject.Parse(File.ReadAllText(path))["sessionId"];
+                return sessionsByPath[path] = ReadSessionId(JObject.Parse(File.ReadAllText(path)));
             }
-            catch
+            catch (Exception ex)
             {
-                return null;
+                Debug.LogWarning($"[NeuroFlex AWS] Pendiente ilegible {Path.GetFileName(path)}: {ex.Message}");
+                return sessionsByPath[path] = null;
             }
         }
 
@@ -293,42 +322,44 @@ namespace NeuroFlexVR
             if (index < 0 || index >= queue.Count) yield break;
             sending = true;
             string path = queue[index];
+            string sessionId = AwsSessionBridge.Instance.CurrentSessionId;
             string body;
-            try
-            {
-                body = File.ReadAllText(path);
-            }
-            catch (Exception exception)
-            {
-                Debug.LogError("[NeuroFlex AWS] No se pudo leer una métrica pendiente: " + exception.Message);
-                queue.RemoveAt(index);
-                sending = false;
-                ProcessQueue();
-                yield break;
-            }
-
             string postEndpoint = Endpoint;
             try
             {
-                var envelope = JObject.Parse(body);
+                body = File.ReadAllText(path);
+                var envelope = JsonConvert.DeserializeObject<JObject>(body,
+                    new JsonSerializerSettings { DateParseHandling = DateParseHandling.None });
+                if (ReadSessionId(envelope) != sessionId)
+                    throw new FormatException("La sesión del pendiente no coincide.");
                 if ((string)envelope["contractVersion"] == "event-v1")
                     postEndpoint += "/events";
-                string payloadSession = (string)envelope["sessionId"];
-                if (payloadSession != AwsSessionBridge.Instance.CurrentSessionId)
+                else
                 {
-                    // No se borra: queda pendiente para una eventual recuperación.
-                    queue.RemoveAt(index);
-                    sending = false;
-                    ProcessQueue();
-                    yield break;
+                    // Compatibilidad con pendientes sin ID raíz y Palomas dentro de request.rounds.
+                    envelope["sessionId"] = sessionId;
+                    foreach (JObject round in (JArray)envelope["rounds"])
+                    {
+                        if ((string)round["sessionId"] != sessionId)
+                            throw new FormatException("La ronda pertenece a otra sesión.");
+                        if (round["request"]?["rounds"]?[0] is JObject nested)
+                        {
+                            if ((string)nested["sessionId"] != sessionId ||
+                                (string)nested["roundId"] != (string)round["roundId"])
+                                throw new FormatException("Identidad de ronda anidada inválida.");
+                            foreach (var field in nested.Properties())
+                                if (round[field.Name] == null) round[field.Name] = field.Value;
+                            round.Remove("request");
+                        }
+                    }
+                    body = envelope.ToString(Formatting.None);
                 }
             }
             catch (Exception exception)
             {
                 Debug.LogError("[NeuroFlex AWS] Elemento pendiente inválido: " + exception.Message);
-                queue.RemoveAt(index);
+                nextQueueAttempt = Time.unscaledTime + 5f;
                 sending = false;
-                ProcessQueue();
                 yield break;
             }
 
@@ -337,6 +368,7 @@ namespace NeuroFlexVR
                 byte[] bytes = Encoding.UTF8.GetBytes(body);
                 request.uploadHandler = new UploadHandlerRaw(bytes);
                 request.downloadHandler = new DownloadHandlerBuffer();
+                request.timeout = 12;
                 request.SetRequestHeader("Content-Type", "application/json");
                 request.SetRequestHeader(
                     "Authorization",
@@ -344,15 +376,24 @@ namespace NeuroFlexVR
 
                 yield return request.SendWebRequest();
 
+                nextQueueAttempt = Time.unscaledTime + 5f;
                 if (request.result == UnityWebRequest.Result.Success &&
                     request.responseCode >= 200 && request.responseCode < 300)
                 {
                     try
                     {
+                        var receipt = JObject.Parse(request.downloadHandler.text);
+                        string roundId = Path.GetFileNameWithoutExtension(path);
+                        if ((string)receipt["status"] != "queued" ||
+                            (postEndpoint.EndsWith("/events", StringComparison.Ordinal)
+                                ? (string)receipt["eventId"] != roundId
+                                : (string)receipt["sessionId"] != sessionId || (int?)receipt["roundsReceived"] != 1))
+                            throw new FormatException("Acuse de recibo inválido.");
                         File.Delete(path);
                         queue.RemoveAt(index);
-                        string roundId = Path.GetFileNameWithoutExtension(path);
-                        Debug.Log("[NeuroFlex AWS] Métrica enviada exitosamente a AWS: " + roundId);
+                        sessionsByPath.Remove(path);
+                        nextQueueAttempt = 0f;
+                        Debug.Log($"[NeuroFlex AWS] Encolada en AWS: {sessionId}/{roundId}");
                         UploadCompleted?.Invoke(roundId, true, "");
                     }
                     catch (Exception exception)
@@ -363,22 +404,13 @@ namespace NeuroFlexVR
                 else
                 {
                     string err = $"HTTP {request.responseCode}: {request.error} - {request.downloadHandler.text}";
-                    Debug.LogWarning("[NeuroFlex AWS] Reintentando envío a AWS: " + err);
+                    Debug.LogWarning($"[NeuroFlex AWS] Reintentando {sessionId}/{Path.GetFileName(path)}: {err}");
                     UploadCompleted?.Invoke(Path.GetFileNameWithoutExtension(path), false, err);
                 }
             }
 
             sending = false;
-            if (queue.Count > 0)
-            {
-                nextQueueAttempt = Time.unscaledTime + 5f;
-                ProcessQueue();
-            }
-            else
-            {
-                ProcessQueue();
-            }
-            StartCoroutine(ReportMetricsStatusRoutine());
+            ProcessQueue();
         }
 
         private IEnumerator ReportMetricsStatusRoutine()
@@ -389,7 +421,8 @@ namespace NeuroFlexVR
                 yield break;
 
             reporting = true;
-            int pending = MatchingCount();
+            int pending = MatchingCount() + PatientSession.PendingCount;
+            lastReportedPending = pending;
             string body = JsonConvert.SerializeObject(new
             {
                 sessionId = bridge.CurrentSessionId,
@@ -397,6 +430,7 @@ namespace NeuroFlexVR
             });
             using (var request = new UnityWebRequest(Endpoint + "/status", UnityWebRequest.kHttpVerbPOST))
             {
+                request.timeout = 10;
                 request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
                 request.downloadHandler = new DownloadHandlerBuffer();
                 request.SetRequestHeader("Content-Type", "application/json");
@@ -410,7 +444,8 @@ namespace NeuroFlexVR
                     {
                         var json = JObject.Parse(request.downloadHandler.text);
                         string status = (string)json["status"];
-                        if (status == "COMPLETED" && !remoteClosureNotified && !finalizationRequested)
+                        if ((string)json["sessionId"] == bridge.CurrentSessionId && bridge.IsSessionActive &&
+                            status == "COMPLETED" && !remoteClosureNotified && !finalizationRequested)
                         {
                             remoteClosureNotified = true;
                             SessionClosedRemotely?.Invoke(
@@ -433,11 +468,7 @@ namespace NeuroFlexVR
             if (bridge == null || !bridge.IsSessionActive || finalizing)
                 yield break;
 
-            if (MatchingCount() > 0)
-            {
-                ProcessQueue();
-                yield break;
-            }
+            if (HasPendingForCurrentSession) yield break;
 
             finalizing = true;
             string body = JsonConvert.SerializeObject(new
@@ -449,14 +480,18 @@ namespace NeuroFlexVR
             });
             using (var request = new UnityWebRequest(Endpoint + "/finalize", UnityWebRequest.kHttpVerbPOST))
             {
+                request.timeout = 12;
                 request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
                 request.downloadHandler = new DownloadHandlerBuffer();
                 request.SetRequestHeader("Content-Type", "application/json");
                 request.SetRequestHeader("Authorization", "Bearer " + bridge.SessionToken);
                 yield return request.SendWebRequest();
 
-                if (request.result == UnityWebRequest.Result.Success &&
-                    request.responseCode >= 200 && request.responseCode < 300)
+                JObject receipt = null;
+                try { receipt = JObject.Parse(request.downloadHandler.text ?? ""); }
+                catch (JsonException) { /* Sin acuse válido, conservar el token para reintentar. */ }
+                if (request.result == UnityWebRequest.Result.Success && request.responseCode == 200 &&
+                    (string)receipt?["sessionId"] == bridge.CurrentSessionId && (string)receipt?["status"] == "COMPLETED")
                 {
                     finalizationRequested = false;
                     finalizing = false;
@@ -468,35 +503,30 @@ namespace NeuroFlexVR
                 }
                 else
                 {
+                    finalizing = false;
+                    if (request.responseCode == 409 && requestedReason == "completed" &&
+                        receipt?["retryable"]?.Type == JTokenType.Boolean && (bool)receipt["retryable"])
+                    {
+                        // SQS ya recibió la última ronda pero el worker todavía no la confirmó.
+                        nextQueueAttempt = Time.unscaledTime + 2f;
+                        yield break;
+                    }
                     string error =
                         $"No se pudo confirmar el cierre ({request.responseCode}). " +
                         "Las métricas pendientes se conservan.";
                     Debug.LogWarning("[NeuroFlex AWS] " + error);
-                    finalizing = false;
                     nextQueueAttempt = Time.unscaledTime + 5f;
-                    Invoke(nameof(ProcessQueue), 5f);
                     FinalizationCompleted?.Invoke(false, error);
                 }
             }
         }
 
-        private string BuildPayload(PatientResult result)
+        private static string BuildPayload(PatientResult result)
         {
-            JToken metrics;
-            try
-            {
-                metrics = JToken.Parse(string.IsNullOrWhiteSpace(result.metricsJson) ? "{}" : result.metricsJson);
-            }
-            catch (JsonException exception)
-            {
-                throw new FormatException("Las métricas locales no son JSON válido.", exception);
-            }
-
-            string sessionId = string.IsNullOrWhiteSpace(result.sessionId) ? NeuroFlexSession.SessionId : result.sessionId;
-            // Formato scenes-v1 compatible con el worker Lambda y DynamoDB multi-tenant
+            var metrics = SavedRoundMetrics.Read(result);
             var roundItem = new JObject
             {
-                ["sessionId"] = sessionId,
+                ["sessionId"] = result.sessionId,
                 ["roundId"] = result.id,
                 ["scenarioId"] = result.scenarioId,
                 ["difficultyLevel"] = result.difficulty,
@@ -505,20 +535,15 @@ namespace NeuroFlexVR
                 ["endedAt"] = result.endedAt
             };
 
-            // Incorporar campos específicos de métricas si existen
-            if (metrics is JObject metricsObj)
-            {
-                foreach (var prop in metricsObj.Properties())
-                {
-                    roundItem[prop.Name] = prop.Value;
-                }
-            }
+            foreach (var field in metrics.Round.Properties())
+                if (roundItem[field.Name] == null) roundItem[field.Name] = field.Value;
+            if (metrics.ArrivalMetadata != null) roundItem["arrivalMetadata"] = metrics.ArrivalMetadata;
 
             var payload = new JObject
             {
                 ["contractVersion"] = "scenes-v1",
-                ["rounds"] = new JArray { roundItem },
-                ["metricas"] = metrics
+                ["sessionId"] = result.sessionId,
+                ["rounds"] = new JArray { roundItem }
             };
 
             return payload.ToString(Formatting.None);

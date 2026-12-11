@@ -40,6 +40,7 @@ export interface SessionData extends DataRecord {
   tag?: string;
   status?: 'ACTIVE' | 'COMPLETED' | string;
   event_count?: number;
+  completedLevels?: number;
   pendingMetrics?: number;
   metricsSyncState?: 'pending' | 'synced' | 'awaiting_vr' | string;
   closureReason?: string;
@@ -56,12 +57,13 @@ export interface SessionData extends DataRecord {
 }
 
 const SCENE_NAMES: Record<string, string> = {
-  puzzle: 'Biblioteca',
+  puzzle: 'Puzzle (Biblioteca)',
   memory: 'Memoria',
   pigeons: 'Palomas',
 };
 
 const SCENE_ORDER = ['puzzle', 'memory', 'pigeons'];
+const DIFFICULTIES: Record<string, string> = { 1: 'Fácil', 2: 'Medio', 3: 'Difícil' };
 
 function asRecord(value: unknown): DataRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -219,11 +221,16 @@ function scoreHierarchy(scenes: SessionScene[]): SessionScene[] {
   });
 }
 
-function scenesFromRounds(rawRounds: unknown): SessionScene[] {
+function scenesFromRounds(rawRounds: unknown, sessionId: string): SessionScene[] {
   const scenesById = new Map<string, SessionScene>();
+  const seen = new Set<string>();
   const rounds = Array.isArray(rawRounds) ? rawRounds : [];
   rounds.forEach((value, index) => {
     const rawRound = asRecord(value);
+    if (rawRound.sessionId != null && rawRound.sessionId !== sessionId) return;
+    const roundId = stringValue(rawRound.roundId, `round-${index}`);
+    if (seen.has(roundId)) return;
+    seen.add(roundId);
     const sceneId = stringValue(
       rawRound.scenarioId ?? rawRound.scenario_id,
       'other',
@@ -240,7 +247,7 @@ function scenesFromRounds(rawRounds: unknown): SessionScene[] {
     if (!difficulty) {
       difficulty = createDifficulty(
         difficultyId,
-        `Nivel ${difficultyId}`,
+        DIFFICULTIES[difficultyId] ?? `Nivel ${difficultyId}`,
         difficultyValue,
       );
       scene.difficulties.push(difficulty);
@@ -248,7 +255,7 @@ function scenesFromRounds(rawRounds: unknown): SessionScene[] {
     difficulty.rounds.push(
       normalizeRound(
         rawRound,
-        stringValue(rawRound.roundId, `round-${index}`),
+        roundId,
         sceneId,
         difficultyValue,
       ),
@@ -288,7 +295,7 @@ async function loadSessions(): Promise<SessionData[]> {
   return rawSessions.map((data) => {
     const sessionId = stringValue(data.sessionId, 'sesion-sin-id');
     const status = stringValue(data.status, 'ACTIVE');
-    const scenes = scenesFromRounds(data.rounds);
+    const scenes = scenesFromRounds(data.rounds, sessionId);
     const cognitiveScore = predictCognitivePerformance(scenes);
     const rounds = scenes.flatMap((scene) =>
       scene.difficulties.flatMap((difficulty) => difficulty.rounds),
@@ -331,6 +338,13 @@ async function loadSessions(): Promise<SessionData[]> {
       timestamp: sessionDate?.toISOString(),
       status,
       event_count: numberValue(data.eventCount) ?? 0,
+      completedLevels: numberValue(data.completedLevels) ?? scenes.reduce(
+        (count, scene) => count + scene.difficulties.filter((difficulty) =>
+          DIFFICULTIES[difficulty.id] && difficulty.rounds.some((round) =>
+            round.status === 'completed' && (scene.id !== 'pigeons' || round.responseCorrect === true),
+          ),
+        ).length, 0,
+      ),
       pendingMetrics: numberValue(data.pendingMetrics) ?? 0,
       metricsSyncState: stringValue(data.metricsSyncState, ''),
       closureReason: stringValue(data.closureReason, ''),

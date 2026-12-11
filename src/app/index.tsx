@@ -68,23 +68,32 @@ const SCORE_STATES = {
   negative: { label: 'NEGATIVO', color: '#FDA4AF', background: 'rgba(244, 63, 94, 0.18)' },
 } as const;
 
+const ROUND_STATUS: Record<string, string> = {
+  completed: 'Completada', abandoned: 'Parcial', interrupted: 'Interrumpida',
+};
+const MOVEMENT_LEVELS: Record<string, string> = { low: 'Bajo', medium: 'Medio', high: 'Alto' };
 const ROUND_METRICS: Record<string, { key: string; label: string }[]> = {
   puzzle: [
+    { key: 'correctPlacements', label: 'Piezas colocadas' },
     { key: 'totalPieces', label: 'Piezas totales' },
+    { key: 'incorrectPlacements', label: 'Movimientos incorrectos' },
+    { key: 'activeTimeMs', label: 'Tiempo activo' },
     { key: 'aidsUsed', label: 'Ayudas utilizadas' },
     { key: 'rotationEnabled', label: 'Rotación habilitada' },
-    { key: 'activeTimeMs', label: 'Tiempo activo' },
   ],
   memory: [
-    { key: 'totalPairs', label: 'Pares totales' },
-    { key: 'pairsFound', label: 'Pares encontrados' },
+    { key: 'pairsFound', label: 'Parejas encontradas' },
+    { key: 'incorrectPairAttempts', label: 'Intentos incorrectos' },
+    { key: 'matchingAccuracyPercent', label: 'Precisión' },
+    { key: 'activeTimeMs', label: 'Tiempo activo' },
     { key: 'aidsUsed', label: 'Ayudas utilizadas' },
     { key: 'previewDurationMs', label: 'Tiempo de vista previa' },
-    { key: 'activeTimeMs', label: 'Tiempo activo' },
   ],
   pigeons: [
     { key: 'actualPigeonCount', label: 'Cantidad correcta' },
     { key: 'userPigeonCount', label: 'Respuesta' },
+    { key: 'absoluteCountError', label: 'Diferencia' },
+    { key: 'responseTimeMs', label: 'Tiempo de respuesta' },
     { key: 'displayDurationMs', label: 'Tiempo de exposición' },
     { key: 'retentionDelayMs', label: 'Tiempo de retención' },
     { key: 'movementLevel', label: 'Movimiento' },
@@ -98,19 +107,82 @@ function recordValue(value: unknown): DataRecord {
 }
 
 function getRoundValue(round: SessionRound, key: string): unknown {
-  const directValue = round[key];
-  return directValue ?? recordValue(round.metrics)[key];
+  const value = round[key] ?? recordValue(round.metrics)[key];
+  if (value != null) return value;
+  if (key === 'pairsFound') return round.correctPairAttempts;
+  if (key === 'incorrectPairAttempts') return round.incorrectAttempts;
+  if (key === 'correctPlacements') return round.completedPieces;
+  if (key === 'incorrectPlacements') return round.incorrectMoves;
+  return undefined;
 }
 
 function displayMetric(value: unknown, key: string): string {
   if (typeof value === 'boolean') return value ? 'Sí' : 'No';
   if (typeof value === 'number' && Number.isFinite(value)) {
-    return key.endsWith('Ms')
-      ? `${(value / 1000).toFixed(1)} s`
-      : String(value);
+    if (key.endsWith('Ms')) return `${value / 1000} s`;
+    if (key.endsWith('Percent')) return `${value}%`;
+    return String(value);
+  }
+  if (key === 'movementLevel' && typeof value === 'string') {
+    return MOVEMENT_LEVELS[value] ?? value;
   }
   if (typeof value === 'string') return value;
   return 'No registrado';
+}
+
+function RoundMeasurements({ sceneId, round }: { sceneId: string; round: SessionRound }) {
+  return (
+    <View style={styles.roundMetrics}>
+      {ROUND_METRICS[sceneId]?.map(({ key, label }) => {
+        const value = getRoundValue(round, key);
+        if (value == null) return null;
+        const total = key === 'pairsFound' ? getRoundValue(round, 'totalPairs') : null;
+        return (
+          <Text key={key} style={styles.roundMetricText}>
+            {label}: {displayMetric(value, key)}{total != null ? ` / ${total}` : ''}
+          </Text>
+        );
+      })}
+    </View>
+  );
+}
+
+function LiveRounds({ session }: { session: SessionData }) {
+  const [expanded, setExpanded] = useState(false);
+  const attempts = session.scenes.flatMap((scene) =>
+    scene.difficulties.flatMap((difficulty) =>
+      difficulty.rounds.map((round, index) => ({ scene, difficulty, round, index })),
+    ),
+  );
+  const time = (round: SessionRound) =>
+    Date.parse(String(round.endedAt ?? round.timestamp ?? round.startedAt)) || 0;
+  attempts.sort((a, b) => time(b.round) - time(a.round));
+  if (!attempts.length) {
+    return <Text style={styles.sessionSubText}>Esperando el resultado de la primera ronda.</Text>;
+  }
+  return (
+    <View>
+      <Text style={styles.sessionSubText}>Dificultades superadas: {session.completedLevels ?? 0}/9</Text>
+      {(expanded ? attempts : attempts.slice(0, 1)).map(({ scene, difficulty, round, index }) => (
+        <View key={round.id} style={styles.roundMetricCard}>
+          <Text style={styles.roundTitle}>
+            {scene.name} · {difficulty.label} · Intento {index + 1}
+          </Text>
+          {round.status !== 'completed' && (
+            <Text style={styles.roundStatus}>Resultado parcial</Text>
+          )}
+          <RoundMeasurements sceneId={scene.id} round={round} />
+        </View>
+      ))}
+      {attempts.length > 1 && (
+        <TouchableOpacity accessibilityRole="button" onPress={() => setExpanded(!expanded)}>
+          <Text style={styles.liveRoundsToggle}>
+            {expanded ? 'Ver solo la última ronda' : `Ver las ${attempts.length} rondas`}
+          </Text>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
 }
 
 function formatProbability(value: number): string {
@@ -126,7 +198,7 @@ function sceneIcon(sceneId: string): string {
 
 function closureReasonLabel(reason?: string): string {
   if (reason === 'surrendered') return 'Retiro del participante';
-  if (reason === 'completed') return 'Actividad completada';
+  if (reason === 'completed') return 'Sesión completada';
   if (reason === 'dashboard') return 'Cierre manual del especialista';
   if (reason === 'interrupted') return 'Sesión interrumpida';
   return reason || 'Sin motivo registrado';
@@ -1014,6 +1086,7 @@ const allSessions = savedSessions;
                     >
                       {metricsSyncLabel(session)}
                     </Text>
+                    <LiveRounds session={session} />
 
                     {confirmingFinalizeId === session.session_id ? (
                       <View style={styles.finalizeConfirmBox}>
@@ -1443,9 +1516,7 @@ const allSessions = savedSessions;
                                                       scene.id,
                                                       round,
                                                     );
-                                                  const status = round.status
-                                                    ? String(round.status)
-                                                    : 'Estado no registrado';
+                                                  const status = ROUND_STATUS[String(round.status)] ?? 'Estado no registrado';
 
                                                   return (
                                                     <View
@@ -1464,12 +1535,16 @@ const allSessions = savedSessions;
                                                         ID: {round.id}
                                                       </Text>
                                                       <View style={styles.roundMetrics}>
-                                                        <Text style={styles.roundMetricText}>
-                                                          {breakdown.goodLabel}: {breakdown.goodHits ?? 'No registrado'}
-                                                        </Text>
-                                                        <Text style={styles.roundMetricText}>
-                                                          {breakdown.badLabel}: {breakdown.badHits ?? 'No registrado'}
-                                                        </Text>
+                                                        {scene.id === 'pigeons' && (
+                                                          <>
+                                                            <Text style={styles.roundMetricText}>
+                                                              {breakdown.goodLabel}: {breakdown.goodHits ?? 'No registrado'}
+                                                            </Text>
+                                                            <Text style={styles.roundMetricText}>
+                                                              {breakdown.badLabel}: {breakdown.badHits ?? 'No registrado'}
+                                                            </Text>
+                                                          </>
+                                                        )}
                                                         <Text style={styles.roundMetricText}>
                                                           {scene.id === 'pigeons' ? 'Tiempo de respuesta exacta' : 'Tiempo estimado en aciertos'}: {breakdown.goodTimeSeconds === null ? 'No disponible' : `${breakdown.goodTimeSeconds.toFixed(1)} s`}
                                                         </Text>
@@ -1477,35 +1552,7 @@ const allSessions = savedSessions;
                                                           {scene.id === 'pigeons' ? 'Tiempo de respuesta inexacta' : 'Tiempo estimado en errores'}: {breakdown.badTimeSeconds === null ? 'No disponible' : `${breakdown.badTimeSeconds.toFixed(1)} s`}
                                                         </Text>
                                                       </View>
-                                                      <View style={styles.roundMetrics}>
-                                                        {ROUND_METRICS[scene.id]?.map(
-                                                          ({ key, label }) => {
-                                                            const value =
-                                                              getRoundValue(
-                                                                round,
-                                                                key,
-                                                              );
-                                                            if (
-                                                              value === undefined ||
-                                                              value === null
-                                                            ) {
-                                                              return null;
-                                                            }
-                                                            return (
-                                                              <Text
-                                                                key={key}
-                                                                style={styles.roundMetricText}
-                                                              >
-                                                                {label}:{' '}
-                                                                {displayMetric(
-                                                                  value,
-                                                                  key,
-                                                                )}
-                                                              </Text>
-                                                            );
-                                                          },
-                                                        )}
-                                                      </View>
+                                                      <RoundMeasurements sceneId={scene.id} round={round} />
                                                     </View>
                                                   );
                                                 },
@@ -1969,7 +2016,8 @@ const styles = StyleSheet.create({
   roundStatus: { color: '#BAE6FD', fontSize: 9, fontWeight: '700', textTransform: 'capitalize' },
   roundId: { color: '#94A3B8', fontSize: 9, marginTop: 2 },
   roundMetrics: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 7 },
-  roundMetricText: { color: '#C5D9E9', fontSize: 10, lineHeight: 15, flexBasis: '47%' },
+  roundMetricText: { color: '#C5D9E9', fontSize: 12, lineHeight: 17, flexBasis: '47%' },
+  liveRoundsToggle: { color: '#99F6E4', fontSize: 13, fontWeight: '600', paddingVertical: 10 },
   estimateDisclaimer: { color: '#AFC4D7', fontSize: 9, lineHeight: 13, fontStyle: 'italic', marginTop: 8 },
   modelDisclaimer: { color: '#AFC4D7', fontSize: 9, lineHeight: 13, fontStyle: 'italic', textAlign: 'center', marginTop: 12 },
   noMetricsText: { color: '#BFD4E7', fontSize: 10, lineHeight: 15, paddingVertical: 5 },

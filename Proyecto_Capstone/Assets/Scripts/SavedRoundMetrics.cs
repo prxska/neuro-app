@@ -11,6 +11,7 @@ namespace NeuroFlexVR
     public sealed class SavedRoundMetrics
     {
         public JObject Round { get; private set; }
+        public JToken ArrivalMetadata { get; private set; }
         public JObject Computed { get; private set; }
         public string ContractVersion { get; private set; }
         private PatientResult record;
@@ -36,10 +37,12 @@ namespace NeuroFlexVR
                     throw new FormatException("Un registro local debe contener una sola ronda.");
                 round = (JObject)rounds[0];
             }
-            foreach (var pair in new[] { new[] { "roundId", record.id }, new[] { "participantId", record.profileId }, new[] { "scenarioId", record.scenarioId } })
-                if (round[pair[0]] != null && (string)round[pair[0]] != pair[1])
+            foreach (var pair in new[] { new[] { "roundId", record.id }, new[] { "sessionId", record.sessionId },
+                new[] { "participantId", record.profileId }, new[] { "scenarioId", record.scenarioId } })
+                if (!string.IsNullOrEmpty(pair[1]) && round[pair[0]] != null && (string)round[pair[0]] != pair[1])
                     throw new FormatException("Las métricas no corresponden a esta ronda o perfil.");
-            var result = new SavedRoundMetrics { record = record, Round = round, ContractVersion = version };
+            var result = new SavedRoundMetrics { record = record, Round = round, ContractVersion = version,
+                ArrivalMetadata = root["arrivalMetadata"] };
             result.Compute();
             return result;
         }

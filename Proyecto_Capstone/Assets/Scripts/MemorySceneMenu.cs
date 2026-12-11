@@ -107,10 +107,16 @@ namespace NeuroFlexVR
             ThemedSceneMenu.Bind(tutorialButton, ShowTutorial);
             ThemedSceneMenu.Bind(retryButton, () => PatientSession.RetryPending());
             PatientSession.SaveStateChanged += RefreshSaveStatus;
+            NeuroFlexSessionProgress.Changed += RefreshProgress;
+            selected = NeuroFlexSessionProgress.NextDifficulty("memory");
             ShowMenu();
         }
 
-        private void OnDestroy() { PatientSession.SaveStateChanged -= RefreshSaveStatus; }
+        private void OnDestroy()
+        {
+            PatientSession.SaveStateChanged -= RefreshSaveStatus;
+            NeuroFlexSessionProgress.Changed -= RefreshProgress;
+        }
 
         public void ShowMenu()
         {
@@ -128,9 +134,17 @@ namespace NeuroFlexVR
 
         private void NextRound()
         {
-            if (selected >= 3 || !PatientSession.IsDifficultyUnlocked("memory", selected + 1)) return;
+            if (!resultsView.gameObject.activeInHierarchy || !CanAdvance()) return;
             selected++;
             StartRound();
+        }
+
+        private bool CanAdvance() => selected < 3 && PatientSession.IsDifficultyUnlocked("memory", selected + 1);
+
+        private void RefreshProgress()
+        {
+            RefreshSelection();
+            resultsView.primaryButton.interactable = CanAdvance();
         }
 
         private void RefreshSelection()
@@ -155,11 +169,11 @@ namespace NeuroFlexVR
         private void ShowResults(int index)
         {
             selected = index + 1;
-            resultsView.primaryButton.interactable = selected < 3 && PatientSession.IsDifficultyUnlocked("memory", selected + 1);
             var manager = managers[index];
             levels[index].SetActive(false);
             difficultyView.gameObject.SetActive(false);
             resultsView.gameObject.SetActive(true);
+            RefreshProgress();
             int attempts = manager.PairsFound + manager.IncorrectAttempts;
             float accuracy = attempts > 0 ? 100f * manager.PairsFound / attempts : 0;
             resultSummary.text = "Parejas encontradas: " + manager.PairsFound + " / " + manager.TotalPairs +

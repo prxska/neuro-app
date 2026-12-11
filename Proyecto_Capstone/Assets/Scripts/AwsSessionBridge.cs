@@ -228,10 +228,13 @@ namespace NeuroFlexVR
         /// </summary>
         public void ConfirmSession(string sessionId, string participantId, string sessionToken)
         {
+            if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(participantId) ||
+                string.IsNullOrWhiteSpace(sessionToken))
+                throw new ArgumentException("Faltan datos de la sesión confirmada.");
             if (pollCoroutine != null) StopCoroutine(pollCoroutine);
 
             currentSessionId = sessionId;
-            currentParticipantId = string.IsNullOrWhiteSpace(participantId) ? "P001" : participantId;
+            currentParticipantId = participantId;
             SessionToken = sessionToken;
 
             NeuroFlexSession.SetSessionId(currentSessionId);
@@ -251,15 +254,12 @@ namespace NeuroFlexVR
 
         /// <summary>
         /// Cierre explícito. Ya no se dispara solo al completar un nivel: la
-        /// sesión sigue activa hasta que el usuario pulsa «Terminar sesión».
+        /// sesión sigue activa hasta que el usuario pulsa «Finalizar sesión».
         /// </summary>
         public void FinalizeSession()
         {
-            if (!IsSessionActive) return;
-            if (SessionCloseController.Instance != null)
-                SessionCloseController.Instance.RequestCompleteFromUnity();
-            else
-                AwsTelemetryUploader.RequestSessionFinalization("completed", null);
+            if (SessionCloseController.CanComplete())
+                SessionCloseController.Instance?.RequestCompleteFromUnity();
         }
 
         public void MarkSessionCompleted(string message = "Sesión finalizada y guardada en AWS.")

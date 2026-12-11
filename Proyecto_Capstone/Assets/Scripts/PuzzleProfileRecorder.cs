@@ -9,7 +9,7 @@ namespace NeuroFlexVR
     {
         public int difficulty = 1;
         private SwapPuzzleManager manager;
-        private string profileId, roundId, startedAt;
+        private string profileId, roundId, startedAt, roundSessionId;
         private bool roundActive, applicationPaused;
         private float activeSeconds;
         private int incorrectPlacements;
@@ -27,6 +27,7 @@ namespace NeuroFlexVR
             FinishRecord("abandoned");
             manager = owner;
             profileId = PatientSession.ActiveProfile?.id;
+            roundSessionId = NeuroFlexSession.SessionId;
             roundId = "r-" + Guid.NewGuid().ToString("N");
             startedAt = LocalProfileDatabase.UtcNow();
             activeSeconds = 0;
@@ -93,7 +94,7 @@ namespace NeuroFlexVR
                 });
             PatientSession.Save(new PatientResult
             {
-                id = roundId, profileId = profileId, sessionId = NeuroFlexSession.SessionId,
+                id = roundId, profileId = profileId, sessionId = roundSessionId,
                 scenarioId = "puzzle", difficulty = Mathf.Clamp(difficulty, 1, 3), status = status,
                 startedAt = startedAt, endedAt = LocalProfileDatabase.UtcNow(),
                 metricsJson = JsonUtility.ToJson(new Metrics

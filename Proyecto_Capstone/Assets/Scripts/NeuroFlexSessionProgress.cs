@@ -14,18 +14,17 @@ namespace NeuroFlexVR
     {
         private static readonly HashSet<string> CompletedRounds = new HashSet<string>();
         private static string sessionId = "";
-        private static bool restoring;
 
         public static event Action Changed;
 
         public static string SessionId => sessionId;
+        public static int CompletedCount => CompletedRounds.Count;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void Reset()
         {
             CompletedRounds.Clear();
             sessionId = "";
-            restoring = false;
             Changed = null;
         }
 
@@ -38,14 +37,11 @@ namespace NeuroFlexVR
         {
             id = (id ?? "").Trim();
             if (id.Length == 0) return;
-            if (id == sessionId)
+            if (id != sessionId)
             {
-                Restore(profileId);
-                return;
+                sessionId = id;
+                CompletedRounds.Clear();
             }
-
-            sessionId = id;
-            CompletedRounds.Clear();
             Restore(profileId);
             Changed?.Invoke();
         }
@@ -55,32 +51,24 @@ namespace NeuroFlexVR
             if (string.IsNullOrWhiteSpace(profileId)) return;
             try
             {
-                restoring = true;
+                foreach (var result in PatientSession.PendingResults)
+                    if (result?.profileId == profileId) AddVictory(result);
                 using (var database = PatientSession.OpenDatabase())
-                {
-                    foreach (PatientResult result in database.ListResults(profileId, 1000))
-                    {
-                        if (result.sessionId != sessionId) continue;
-                        if (result.status != "completed") continue;
-                        CompletedRounds.Add(Key(result.scenarioId, result.difficulty));
-                    }
-                }
+                    foreach (var result in database.CompletedInSession(profileId, sessionId))
+                        AddVictory(result);
             }
             catch (Exception exception)
             {
                 Debug.LogWarning("[NeuroFlex] No se pudo recuperar el progreso de la sesión: " + exception.Message);
             }
-            finally
-            {
-                restoring = false;
-            }
         }
 
         public static bool IsDifficultyUnlocked(string scenarioId, int difficulty)
         {
-            if (difficulty <= 1) return true;
-            if (difficulty > 3) return false;
-            return CompletedRounds.Contains(Key(scenarioId, difficulty - 1));
+            if (!IsSceneAvailable(scenarioId) || difficulty < 1 || difficulty > 3) return false;
+            for (int previous = 1; previous < difficulty; previous++)
+                if (!IsDifficultyComplete(scenarioId, previous)) return false;
+            return true;
         }
 
         public static bool IsDifficultyComplete(string scenarioId, int difficulty)
@@ -96,8 +84,7 @@ namespace NeuroFlexVR
                    IsDifficultyComplete(scenarioId, 3);
         }
 
-        // Se conserva por compatibilidad, pero el cierre de sesión ya NO depende
-        // de completar las tres actividades: depende de la actividad jugada.
+        // Solo las nueve combinaciones distintas de esta sesión habilitan el cierre.
         public static bool AreAllScenesComplete()
         {
             return IsActivityComplete("pigeons") &&
@@ -107,7 +94,9 @@ namespace NeuroFlexVR
 
         public static bool IsSceneComplete(string scenarioId) => IsActivityComplete(scenarioId);
 
-        public static bool IsSceneAvailable(string scenarioId) => !IsActivityComplete(scenarioId);
+        // Repetir una actividad crea otra ronda, sin sumar otra combinación.
+        public static bool IsSceneAvailable(string scenarioId) =>
+            scenarioId == "pigeons" || scenarioId == "memory" || scenarioId == "puzzle";
 
         /// <summary>Primera dificultad no completada (1..3). Si todas están listas devuelve 3.</summary>
         public static int NextDifficulty(string scenarioId)
@@ -128,14 +117,29 @@ namespace NeuroFlexVR
 
         public static void Register(PatientResult result)
         {
-            if (result == null || result.status != "completed") return;
-            if (string.IsNullOrWhiteSpace(result.sessionId)) return;
-            if (string.IsNullOrWhiteSpace(sessionId))
-                sessionId = result.sessionId;
-            if (result.sessionId != sessionId) return;
+            if (string.IsNullOrWhiteSpace(sessionId)) sessionId = NeuroFlexSession.SessionId;
+            if (AddVictory(result)) Changed?.Invoke();
+        }
 
-            if (CompletedRounds.Add(Key(result.scenarioId, result.difficulty)) && !restoring)
-                Changed?.Invoke();
+        private static bool AddVictory(PatientResult result)
+        {
+            if (result == null || result.sessionId != sessionId || result.status != "completed" ||
+                !IsSceneAvailable(result.scenarioId) || result.difficulty < 1 || result.difficulty > 3)
+                return false;
+            // Palomas registra como completed cualquier respuesta enviada, también las inexactas.
+            if (result.scenarioId == "pigeons")
+            {
+                try
+                {
+                    if ((bool?)SavedRoundMetrics.Read(result).Computed["responseCorrect"] != true) return false;
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[NeuroFlex] Respuesta de Palomas inválida en {result.id}: {ex.Message}");
+                    return false;
+                }
+            }
+            return CompletedRounds.Add(Key(result.scenarioId, result.difficulty));
         }
 
         private static string Key(string scenarioId, int difficulty)

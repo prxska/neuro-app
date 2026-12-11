@@ -130,7 +130,7 @@ namespace NeuroFlexVR
             };
             database.Execute(
                 "INSERT INTO patient_profiles (profile_id,alias,alias_key,created_at,age) VALUES (?,?,?,?,?) ON CONFLICT(profile_id) DO NOTHING",
-                profile.id, profile.alias, ("session:" + profile.id).ToUpperInvariant(),
+                profile.id, profile.alias, "session:" + profile.id,
                 profile.createdAt, age.ToString(CultureInfo.InvariantCulture));
             return profile;
         }
@@ -143,17 +143,38 @@ namespace NeuroFlexVR
             return profiles;
         }
 
-        public void SaveResult(PatientResult result)
+        public void SaveResult(PatientResult result, string confirmedParticipantId = null)
         {
             if (result == null || string.IsNullOrEmpty(result.id) || string.IsNullOrEmpty(result.profileId) ||
                 string.IsNullOrEmpty(result.sessionId) || string.IsNullOrEmpty(result.startedAt) ||
                 string.IsNullOrEmpty(result.endedAt) || string.IsNullOrEmpty(result.metricsJson))
                 throw new ArgumentException("El resultado debe incluir perfil, sesión, fechas y métricas.");
-            // A repeated lifecycle callback must neither duplicate nor overwrite a saved round.
-            database.Execute("INSERT INTO activity_results VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(result_id) DO NOTHING",
-                result.id, result.profileId, result.sessionId, result.scenarioId,
-                result.difficulty.ToString(CultureInfo.InvariantCulture), result.status,
-                result.startedAt, result.endedAt, result.metricsJson);
+            if (confirmedParticipantId != null && result.profileId != confirmedParticipantId)
+                throw new InvalidOperationException("La ronda pertenece a otro perfil.");
+            database.Execute("BEGIN IMMEDIATE");
+            try
+            {
+                // Si falló el alta al emparejar, recuperar únicamente la identidad confirmada.
+                if (confirmedParticipantId != null)
+                    GetOrCreateProfile(confirmedParticipantId, null);
+                database.Execute("INSERT INTO activity_results (result_id,profile_id,session_id,scenario_id,difficulty,status,started_at,ended_at,metrics_json) " +
+                    "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(result_id) DO NOTHING",
+                    result.id, result.profileId, result.sessionId, result.scenarioId,
+                    result.difficulty.ToString(CultureInfo.InvariantCulture), result.status,
+                    result.startedAt, result.endedAt, result.metricsJson);
+                database.Execute("COMMIT");
+            }
+            catch { database.Execute("ROLLBACK"); throw; }
+        }
+
+        public IEnumerable<PatientResult> CompletedInSession(string profileId, string sessionId)
+        {
+            foreach (var row in database.Query(
+                "SELECT result_id,scenario_id,difficulty,metrics_json FROM activity_results " +
+                "WHERE profile_id = ? AND session_id = ? AND status = 'completed'", profileId, sessionId))
+                yield return new PatientResult { id = row[0], profileId = profileId, sessionId = sessionId,
+                    scenarioId = row[1], difficulty = int.Parse(row[2], CultureInfo.InvariantCulture),
+                    status = "completed", metricsJson = row[3] };
         }
 
         public List<PatientResult> ListResults(string profileId, int limit = 100)
@@ -328,7 +349,8 @@ namespace NeuroFlexVR
         public static string LastSaveMessage { get; private set; } = "";
         public static event Action SaveStateChanged;
         private static readonly List<PatientResult> Pending = new List<PatientResult>();
-        public static bool HasPendingResults => Pending.Count > 0;
+        public static bool HasPendingResults => Pending.Exists(IsCurrentResult);
+        public static int PendingCount => Pending.FindAll(IsCurrentResult).Count;
         private static bool pendingLoaded;
         [Serializable] private sealed class PendingFile { public List<PatientResult> results = new List<PatientResult>(); }
         private static string PendingPath => Path.Combine(Application.persistentDataPath, "NeuroFlex", "pending-results.json");
@@ -371,7 +393,21 @@ namespace NeuroFlexVR
         }
 
         public static LocalProfileDatabase OpenDatabase() => new LocalProfileDatabase(DatabasePath);
-        public static void Select(PatientProfile profile) { ActiveProfile = profile; }
+        public static void Select(PatientProfile profile)
+        {
+            var bridge = AwsSessionBridge.Instance;
+            if (bridge != null && bridge.IsSessionActive && profile?.id != bridge.CurrentParticipantId) return;
+            ActiveProfile = profile;
+        }
+
+        private static bool IsCurrentResult(PatientResult result)
+        {
+            if (result == null || string.IsNullOrEmpty(result.profileId)) return false;
+            var bridge = AwsSessionBridge.Instance;
+            if (bridge != null && bridge.IsSessionActive)
+                return result.sessionId == bridge.CurrentSessionId && result.profileId == bridge.CurrentParticipantId;
+            return result.sessionId == NeuroFlexSession.SessionId;
+        }
 
         /// <summary>
         /// Selecciona el perfil de la sesión confirmada, creándolo en SQLite si
@@ -412,24 +448,27 @@ namespace NeuroFlexVR
 
         public static bool Save(PatientResult result)
         {
-            try { LoadPending(); }
-            catch (Exception ex) { Debug.LogError("[NeuroFlex] No se pudo leer el respaldo pendiente: " + ex.Message); }
             if (result == null)
                 throw new ArgumentNullException(nameof(result));
+            var bridge = AwsSessionBridge.Instance;
+            if (bridge != null && bridge.IsSessionActive && result.sessionId == bridge.CurrentSessionId &&
+                string.IsNullOrEmpty(result.profileId))
+                result.profileId = bridge.CurrentParticipantId;
+            // El resultado del juego desbloquea el nivel, independientemente del disco y de la red.
+            if (bridge == null || !bridge.IsSessionActive || IsCurrentResult(result))
+                NeuroFlexSessionProgress.Register(result);
+            try { LoadPending(); }
+            catch (Exception ex) { Debug.LogError("[NeuroFlex] No se pudo leer el respaldo pendiente: " + ex.Message); }
+            if (!Pending.Exists(row => row != null && row.id == result.id)) Pending.Add(result);
+            try { if (pendingLoaded) PersistPending(); }
+            catch (Exception ex) { Debug.LogWarning("[NeuroFlex] No se pudo escribir el respaldo pendiente: " + ex.Message); }
             if (string.IsNullOrEmpty(result.profileId))
             {
-                Pending.Add(result);
-                try { if (pendingLoaded) PersistPending(); }
-                catch (Exception ex) { Debug.LogWarning("[NeuroFlex] No se pudo escribir el respaldo anónimo: " + ex.Message); }
-                NeuroFlexSessionProgress.Register(result);
                 ResultStored?.Invoke(result);
                 LastSaveMessage = "Resultado anónimo guardado en la sesión.";
                 SaveStateChanged?.Invoke();
                 return true;
             }
-            Pending.Add(result);
-            try { if (pendingLoaded) PersistPending(); }
-            catch (Exception ex) { Debug.LogWarning("[NeuroFlex] No se pudo escribir el respaldo pendiente: " + ex.Message); }
             return RetryPending();
         }
 
@@ -462,41 +501,41 @@ namespace NeuroFlexVR
 
         public static bool RetryPending()
         {
-            var storedResults = new List<PatientResult>();
+            bool saved = true;
             try
             {
                 LoadPending();
+                // Un respaldo de otra sesión nunca se publica con el token actual.
+                var current = Pending.FindAll(IsCurrentResult);
+                if (current.Count == 0) return true;
+                var bridge = AwsSessionBridge.Instance;
+                string participant = bridge != null && bridge.IsSessionActive ? bridge.CurrentParticipantId : null;
                 using (var db = OpenDatabase())
-                    for (int i = 0, count = Pending.Count; i < count && Pending.Count > 0; i++)
+                    foreach (var result in current)
                     {
-                        PatientResult result = Pending[0];
-                        if (string.IsNullOrEmpty(result.profileId))
+                        try
                         {
-                            Pending.RemoveAt(0);
-                            Pending.Add(result);
-                            continue;
+                            db.SaveResult(result, participant);
+                            // Retirar el respaldo solo después de entregar la ronda a la cola durable.
+                            ResultStored?.Invoke(result);
+                            Pending.Remove(result);
                         }
-                        db.SaveResult(result);
-                        storedResults.Add(result);
-                        Pending.RemoveAt(0);
+                        catch (Exception ex)
+                        {
+                            saved = false;
+                            Debug.LogWarning($"[NeuroFlex] Pendiente {result.sessionId}/{result.id}: {ex.Message}");
+                        }
                     }
                 PersistPending();
-                LastSaveMessage = "Resultados guardados en el perfil.";
-                SaveStateChanged?.Invoke();
-                foreach (PatientResult result in storedResults)
-                {
-                    NeuroFlexSessionProgress.Register(result);
-                    ResultStored?.Invoke(result);
-                }
-                return true;
             }
             catch (Exception exception)
             {
-                LastSaveMessage = "No se pudo guardar en la base. Reintenta el guardado.";
-                Debug.LogError("[NeuroFlex] " + LastSaveMessage + " " + exception.Message);
-                SaveStateChanged?.Invoke();
-                return false;
+                saved = false;
+                Debug.LogWarning("[NeuroFlex] Guardado local pendiente: " + exception.Message);
             }
+            LastSaveMessage = saved ? "Resultados guardados en el perfil." : "Guardado local pendiente. Se reintentará.";
+            SaveStateChanged?.Invoke();
+            return saved;
         }
     }
 }

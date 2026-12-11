@@ -39,6 +39,7 @@ public class MemoryGameManager : MonoBehaviour
     private string roundId;
     private string startedAt;
     private string profileId;
+    private string roundSessionId;
 
     [System.Serializable]
     private class RoundMetrics
@@ -99,6 +100,7 @@ public class MemoryGameManager : MonoBehaviour
         ActiveSeconds = 0;
         isEvaluating = false;
         profileId = PatientSession.ActiveProfile?.id;
+        roundSessionId = NeuroFlexSession.SessionId;
         roundId = "r-" + System.Guid.NewGuid().ToString("N");
         startedAt = LocalProfileDatabase.UtcNow();
         roundActive = true;
@@ -252,7 +254,7 @@ public class MemoryGameManager : MonoBehaviour
             });
         PatientSession.Save(new PatientResult
         {
-            id = roundId, profileId = profileId, sessionId = NeuroFlexSession.SessionId,
+            id = roundId, profileId = profileId, sessionId = roundSessionId,
             scenarioId = "memory", difficulty = difficultyLevel, status = status,
             startedAt = startedAt, endedAt = LocalProfileDatabase.UtcNow(),
             metricsJson = JsonUtility.ToJson(new RoundMetrics

@@ -164,6 +164,7 @@ namespace NeuroFlexVR
         private string roundGroup;
         private string roundParticipant;
         private string roundProfileId;
+        private string roundSessionId;
         private string roundScenarioVersion;
         private bool roundDistractionsEnabled;
         private PigeonDistractorType roundDistractorType;
@@ -290,6 +291,7 @@ namespace NeuroFlexVR
             roundAssessment = assessmentMode;
             roundGroup = string.IsNullOrWhiteSpace(comparisonGroupId) ? null : comparisonGroupId.Trim();
             roundProfileId = PatientSession.ActiveProfile?.id;
+            roundSessionId = NeuroFlexSession.SessionId;
             roundParticipant = roundProfileId ?? (participantId.Trim() == "p-demo"
                 ? "p-" + Guid.NewGuid().ToString("N") : participantId.Trim());
             roundScenarioVersion = scenarioVersion.Trim();
@@ -590,7 +592,7 @@ namespace NeuroFlexVR
             PigeonRoundRecord record = new PigeonRoundRecord
             {
                 participantId = roundParticipant,
-                sessionId = NeuroFlexSession.SessionId,
+                sessionId = roundSessionId,
                 roundId = currentRoundId,
                 difficultyLevel = roundDifficultyLevel,
                 startedAt = PigeonTelemetry.TimestampUtc(startedUtc),
@@ -622,7 +624,6 @@ namespace NeuroFlexVR
 
             phase = Phase.Finished;
             isPaused = false;
-            UpdatePanels(phase);
             LastRoundRecord = record;
             LastArrivalMetadata = BuildArrivalMetadata(terminalStatus);
             PatientSession.Save(new PatientResult
@@ -633,6 +634,7 @@ namespace NeuroFlexVR
                 metricsJson = "{\"request\":" + PigeonTelemetry.ToRequestJson(record) +
                     ",\"arrivalMetadata\":" + LastArrivalMetadata + "}"
             });
+            UpdatePanels(phase);
 
             // Solo las rondas completadas reciben puntaje e imagen de resultado.
             if (terminalStatus == "completed" && submittedUtc.HasValue && hiddenUtc.HasValue)

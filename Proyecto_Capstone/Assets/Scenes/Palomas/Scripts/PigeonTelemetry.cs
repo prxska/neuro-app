@@ -46,6 +46,7 @@ namespace NeuroFlexVR
 
         public int actualPigeonCount;
         public int? userPigeonCount;
+        public bool Won => status == "completed" && userPigeonCount == actualPigeonCount;
         public int displayDurationMs;
         public int? responseTimeMs;
         public string pigeonsHiddenAt;

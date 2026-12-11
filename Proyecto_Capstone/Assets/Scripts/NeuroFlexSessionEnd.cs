@@ -9,9 +9,10 @@ namespace NeuroFlexVR
 
         public void ShowThankYouIfComplete()
         {
-            // La sesión NO se finaliza automáticamente. El cierre solo ocurre
-            // cuando el participante pulsa «Terminar sesión».
-            if (NeuroFlexSessionProgress.AreAllScenesComplete())
+            // Un evento antiguo de victoria no puede saltarse el botón ni la confirmación.
+            if (AwsSessionBridge.Instance != null &&
+                AwsSessionBridge.Instance.CurrentState == SessionHandshakeState.Completed &&
+                NeuroFlexSessionProgress.AreAllScenesComplete())
                 SceneManager.LoadScene(thankYouScene);
         }
     }

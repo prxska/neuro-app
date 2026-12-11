@@ -91,7 +91,10 @@ namespace NeuroFlexVR
         {
             // The controller's Awake can run before ours; Start happens after all Awake calls.
             initialized = true;
-            SelectDifficulty(initialDifficulty);
+            int level = NeuroFlexSessionProgress.NextDifficulty("pigeons");
+            SelectDifficulty(level);
+            if (roundController != null)
+                roundController.GetComponent<PigeonRoundMenu>()?.RefreshSelection();
         }
 
         /// <summary>Connect to a Button's OnClick and set a fixed integer 1, 2 or 3.</summary>
